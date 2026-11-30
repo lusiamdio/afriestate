@@ -216,6 +216,13 @@ export interface UserDocument {
     type: 'pdf' | 'doc' | 'image';
     uploadDate: number;
     url: string; // In a real app, this would be a secure URL
+    sha256Hash?: string;
+    fileSize?: number;
+    signatureHex?: string;
+    publicKeyJwk?: JsonWebKey;
+    signedAt?: number;
+    signedBy?: string;
+    signatureRef?: string;
 }
 
 

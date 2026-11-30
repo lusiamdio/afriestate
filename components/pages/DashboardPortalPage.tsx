@@ -55,6 +55,7 @@ interface DashboardPortalPageProps {
   onBackToMarketplace: () => void;
   onOpenAuth: () => void;
   onLogout: () => void;
+  onUpdateUser?: (patch: Partial<User>) => Promise<{ user: User; syncedToSupabase: boolean } | void> | void;
   onEditProperty: (property: Property) => void;
   onDeleteProperty: (propertyId: string) => void;
   onDraftReply: (inquiry: TourRequest) => void;
@@ -239,6 +240,10 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
         onListPropertyClick={props.onListPropertyClick}
         onSendMessage={props.onSendMessage}
         onNavigatePlatformPage={props.onNavigatePlatformPage}
+        onLogout={onLogout}
+        onUpdateUser={props.onUpdateUser}
+        theme={theme}
+        onThemeToggle={onThemeToggle}
       />
     );
   };

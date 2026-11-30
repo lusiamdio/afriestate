@@ -40,6 +40,9 @@ const __dirname = path.dirname(__filename);
       /^(?:AI_APIS?|AI_API_KEYS?|ALT_AI|GROQ|TOGETHER|AIML|DEEPSEEK|MISTRAL|AUTHENTICATION_KEY|AI_AUTH_KEY)/i.test(k)
     );
     const hasSecretVisa = existingEnvKeys.some((k) => /^VISA/i.test(k));
+    const hasSecretFlightGds = existingEnvKeys.some((k) =>
+      /^(?:TRAVELOPRO_(?:HOTEL|CAR)_BASE_URL|FLIGHT_API|HOTEL_API|CAR_API)/i.test(k)
+    );
 
     const localEnvPath = path.join(__dirname, '.env.local');
     if (fs.existsSync(localEnvPath)) {
@@ -78,6 +81,7 @@ const __dirname = path.dirname(__filename);
         if (hasSecretOpenAi && /^OPENAI/i.test(key)) continue;
         if (hasSecretAltAi && /^(?:AI_APIS?|AI_API_KEYS?|ALT_AI|GROQ|TOGETHER|AIML|DEEPSEEK|MISTRAL|AUTHENTICATION_KEY|AI_AUTH_KEY)/i.test(key)) continue;
         if (hasSecretVisa && /^VISA/i.test(key)) continue;
+        if (hasSecretFlightGds && /^(?:TRAVELOPRO_(?:HOTEL|CAR)_BASE_URL|FLIGHT_API|HOTEL_API|CAR_API)/i.test(key)) continue;
         process.env[key] = val;
       }
     }
@@ -131,6 +135,7 @@ app.use('/api/gemini', createRateLimiter('gemini', 90));
 app.use('/api/ai', createRateLimiter('ai', 90));
 app.use('/api/payments', createRateLimiter('payments', 30));
 app.use('/api/banking', createRateLimiter('banking', 60));
+app.use('/api/visa-direct', createRateLimiter('visa-direct', 60));
 app.use('/api/visa', createRateLimiter('visa', 90));
 app.use('/api/travel', createRateLimiter('travel', 120));
 app.use('/api/neighborhood', createRateLimiter('neighborhood', 120));
@@ -212,6 +217,9 @@ let pwPushRotationCount = 0;
 let openRouterRotationCount = 0;
 let openAiRotationCount = 0;
 let alternativeAiRotationCount = 0;
+let flightGdsRotationCount = 0;
+let hotelV6RotationCount = 0;
+let carV1RotationCount = 0;
 
 function isSafeHttpsUrl(rawUrl: string): boolean {
   try {
@@ -285,10 +293,7 @@ function getOpenRouterApiKeys(): string[] {
 }
 
 function getOpenRouterBaseUrls(): string[] {
-  const configured = collectSecretKeyPool([
-    /^OPENROUTER(?:_API)?_(?:BASE_?)?URLS?(?:_.*)?$/i,
-  ]).filter((u) => isSafeHttpsUrl(u));
-  return configured.length > 0 ? configured : ['https://openrouter.ai/api/v1'];
+  return ['https://openrouter.ai/api/v1'];
 }
 
 function getOpenAiApiKeys(): string[] {
@@ -304,10 +309,7 @@ function getOpenAiApiKeys(): string[] {
 }
 
 function getOpenAiBaseUrls(): string[] {
-  const configured = collectSecretKeyPool([
-    /^OPENAI(?:_API)?_(?:BASE_?)?URLS?(?:_.*)?$/i,
-  ]).filter((u) => isSafeHttpsUrl(u));
-  return configured.length > 0 ? configured : ['https://api.openai.com/v1'];
+  return ['https://api.openai.com/v1'];
 }
 
 function getAlternativeAiApiKeys(): string[] {
@@ -928,7 +930,7 @@ function sanitizeConfig(config: any = {}) {
 function mapOpenRouterModel(modelName?: string, provider: 'openrouter' | 'alternative' = 'openrouter'): string {
   const envDefault =
     provider === 'openrouter'
-      ? (process.env.OPENROUTER_MODEL || '').trim()
+      ? ''
       : (process.env.AI_API_MODEL || process.env.OPENAI_MODEL || '').trim();
   if (modelName && modelName.includes('/')) {
     return modelName.trim();
@@ -3174,6 +3176,965 @@ app.get('/api/travel/languages', async (req, res) => {
   });
 });
 
+// 5b-6b. Travelopro / Flight GDS REST API Proxy (Search, Revalidate, Book, Ticket, Cancel & Post-Ticketing)
+const TRAVELOPRO_FLIGHT_BASE_URL = 'https://travelnext.works/api/aeroVE5';
+const TRAVELOPRO_DEFAULT_ACCESS = 'Test';
+const TRAVELOPRO_DEFAULT_IP = '41.56.173.109';
+
+async function callTraveloproGds(
+  endpointPath: string,
+  rawBody: Record<string, any> = {},
+  options: { injectAuth?: boolean } = {}
+) {
+  const { injectAuth = true } = options;
+  const { user_id, user_password, access, ip_address, ...cleanBody } = rawBody || {};
+  flightGdsRotationCount += 1;
+
+  if (injectAuth && (!user_id || !user_password)) {
+    const err: any = new Error(
+      'Travelopro Flight GDS credentials (user_id and user_password) are required for authenticated requests.'
+    );
+    err.status = 503;
+    throw err;
+  }
+
+  const targetUrl = `${TRAVELOPRO_FLIGHT_BASE_URL}/${endpointPath.replace(/^\/+/, '')}`;
+  const payload = injectAuth
+    ? {
+        user_id: String(user_id),
+        user_password: String(user_password),
+        access: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+        ip_address: String(ip_address || TRAVELOPRO_DEFAULT_IP),
+        ...cleanBody,
+      }
+    : cleanBody;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+  try {
+    const upstream = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    const text = await upstream.text();
+    let parsed: any = null;
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = { rawText: text.slice(0, 500) };
+    }
+
+    if (!upstream.ok) {
+      const msg =
+        parsed?.Errors?.[0]?.ErrorMessage ||
+        parsed?.error ||
+        parsed?.message ||
+        `Flight GDS returned HTTP ${upstream.status}.`;
+      const err: any = new Error(msg);
+      err.status = upstream.status;
+      throw err;
+    }
+
+    return {
+      data: parsed,
+      poolSize: 1,
+      accessMode: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+      endpoint: endpointPath,
+    };
+  } catch (err: any) {
+    const outErr: any = new Error(err?.message || 'Flight GDS upstream temporarily unavailable.');
+    outErr.status = err?.status || 502;
+    throw outErr;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get('/api/travel/gds/status', (_req, res) => {
+  res.json({
+    configured: false,
+    poolSize: 0,
+    accessMode: TRAVELOPRO_DEFAULT_ACCESS,
+    baseUrlHost: 'travelnext.works',
+    supportedOperations: [
+      'search',
+      'fare-rules',
+      'book',
+      'trip-details',
+      'ticket-order',
+      'cancel',
+      'booking-notes',
+      'airlines',
+      'airports',
+      'post-ticketing/void',
+      'post-ticketing/void-quote',
+      'post-ticketing/reissue-quote',
+      'post-ticketing/reissue-confirm',
+      'post-ticketing/refund',
+      'post-ticketing/refund-quote',
+    ],
+    checkedAt: new Date().toISOString(),
+  });
+});
+
+app.post('/api/travel/gds/search', async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!Array.isArray(body.OriginDestinationInfo) || body.OriginDestinationInfo.length === 0) {
+      return res.status(400).json({ error: 'OriginDestinationInfo array is required for flight availability search.' });
+    }
+    const result = await callTraveloproGds('availability', {
+      requiredCurrency: String(body.requiredCurrency || 'USD').toUpperCase(),
+      journeyType: String(body.journeyType || 'OneWay'),
+      OriginDestinationInfo: body.OriginDestinationInfo,
+      class: String(body.class || 'Economy'),
+      adults: Number(body.adults ?? 1),
+      childs: Number(body.childs ?? 0),
+      infants: Number(body.infants ?? 0),
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Flight GDS search failed.' });
+  }
+});
+
+app.post('/api/travel/gds/fare-rules', async (req, res) => {
+  try {
+    const { session_id, fare_source_code } = req.body || {};
+    if (!session_id || !fare_source_code) {
+      return res.status(400).json({ error: 'Both session_id and fare_source_code are required.' });
+    }
+    const result = await callTraveloproGds(
+      'fare_rules',
+      { session_id: String(session_id), fare_source_code: String(fare_source_code) },
+      { injectAuth: false }
+    );
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Flight fare rules lookup failed.' });
+  }
+});
+
+app.post('/api/travel/gds/book', async (req, res) => {
+  try {
+    const { flightBookingInfo, paxInfo } = req.body || {};
+    if (!flightBookingInfo?.flight_session_id || !flightBookingInfo?.fare_source_code || !paxInfo?.paxDetails) {
+      return res.status(400).json({
+        error: 'flightBookingInfo (flight_session_id, fare_source_code) and paxInfo.paxDetails are required.',
+      });
+    }
+    const result = await callTraveloproGds('booking', { flightBookingInfo, paxInfo }, { injectAuth: false });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Flight GDS booking failed.' });
+  }
+});
+
+app.post('/api/travel/gds/trip-details', async (req, res) => {
+  try {
+    const { UniqueID } = req.body || {};
+    if (UniqueID === undefined) {
+      return res.status(400).json({ error: 'UniqueID is required for trip details.' });
+    }
+    const result = await callTraveloproGds('trip_details', { UniqueID: String(UniqueID) });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Trip details lookup failed.' });
+  }
+});
+
+app.post('/api/travel/gds/ticket-order', async (req, res) => {
+  try {
+    const { UniqueID } = req.body || {};
+    if (UniqueID === undefined) {
+      return res.status(400).json({ error: 'UniqueID is required to issue ticket.' });
+    }
+    const result = await callTraveloproGds('ticket_order', { UniqueID: String(UniqueID) });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Ticket order failed.' });
+  }
+});
+
+app.post('/api/travel/gds/cancel', async (req, res) => {
+  try {
+    const { UniqueID } = req.body || {};
+    if (UniqueID === undefined) {
+      return res.status(400).json({ error: 'UniqueID is required to cancel booking.' });
+    }
+    const result = await callTraveloproGds('cancel', { UniqueID: String(UniqueID) });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Flight cancellation failed.' });
+  }
+});
+
+app.post('/api/travel/gds/booking-notes', async (req, res) => {
+  try {
+    const { UniqueID, notes } = req.body || {};
+    if (UniqueID === undefined || typeof notes !== 'string' || !notes.trim()) {
+      return res.status(400).json({ error: 'UniqueID and non-empty notes are required.' });
+    }
+    const result = await callTraveloproGds('booking_notes', {
+      UniqueID: String(UniqueID),
+      notes: notes.trim().slice(0, 1000),
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Booking notes update failed.' });
+  }
+});
+
+app.get('/api/travel/gds/airlines', async (_req, res) => {
+  try {
+    const result = await callTraveloproGds('airline_list', {});
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Airline list fetch failed.' });
+  }
+});
+
+app.get('/api/travel/gds/airports', async (_req, res) => {
+  try {
+    const result = await callTraveloproGds('airport_list', {});
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Airport list fetch failed.' });
+  }
+});
+
+const GDS_POST_TICKETING_ENDPOINTS: Record<string, string> = {
+  void: 'void',
+  'void-quote': 'void_quote',
+  'reissue-quote': 'reissue_quote',
+  'reissue-confirm': 'reissue_confirm',
+  refund: 'refund',
+  'refund-quote': 'refund_quote',
+};
+
+app.post('/api/travel/gds/post-ticketing/:action', async (req, res) => {
+  try {
+    const action = String(req.params.action || '').trim().toLowerCase();
+    const targetEndpoint = GDS_POST_TICKETING_ENDPOINTS[action];
+    if (!targetEndpoint) {
+      return res.status(400).json({
+        error: 'Unsupported post-ticketing action. Use void, void-quote, reissue-quote, reissue-confirm, refund, or refund-quote.',
+      });
+    }
+    const body = req.body || {};
+    if (body.UniqueID === undefined) {
+      return res.status(400).json({ error: 'UniqueID is required for post-ticketing requests.' });
+    }
+    const result = await callTraveloproGds(targetEndpoint, body);
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Post-ticketing request failed.' });
+  }
+});
+
+// 5b-6c. Travelopro Hotel API v6 Proxy (City / HotelCode / Geo Search, Details, Room Rates, Rate Rules, Booking, Cancel & Static Content)
+function getHotelV6BaseUrls(): string[] {
+  const configured = collectSecretKeyPool([
+    /^(?:TRAVELOPRO_HOTEL|HOTEL_API)_(?:BASE_?)?URLS?(?:_.*)?$/i,
+  ]).filter((u) => isSafeHttpsUrl(u));
+  return configured.length > 0 ? configured : ['https://travelnext.works/api/hotel-api-v6'];
+}
+
+async function callTraveloproHotelV6(
+  endpointPath: string,
+  options: {
+    method?: 'GET' | 'POST';
+    body?: Record<string, any>;
+    query?: Record<string, string | number | undefined>;
+    injectAuth?: 'body' | 'query' | 'none';
+  } = {}
+) {
+  const { method = 'POST', body = {}, query = {}, injectAuth = 'body' } = options;
+  const { user_id, user_password, access, ip_address, ...cleanBody } = body || {};
+  hotelV6RotationCount += 1;
+
+  if (injectAuth !== 'none' && (!user_id || !user_password)) {
+    const err: any = new Error(
+      'Travelopro Hotel API v6 credentials (user_id and user_password) are required for authenticated requests.'
+    );
+    err.status = 503;
+    throw err;
+  }
+
+  const hotelBaseUrls = getHotelV6BaseUrls();
+  const baseUrl = hotelBaseUrls[0].replace(/\/+$/, '');
+  const urlObj = new URL(`${baseUrl}/${endpointPath.replace(/^\/+/, '')}`);
+  for (const [k, v] of Object.entries(query)) {
+    if (v !== undefined && k !== 'user_id' && k !== 'user_password' && k !== 'access' && k !== 'ip_address') {
+      urlObj.searchParams.set(k, String(v));
+    }
+  }
+  if (injectAuth === 'query') {
+    urlObj.searchParams.set('user_id', String(user_id));
+    urlObj.searchParams.set('user_password', String(user_password));
+    urlObj.searchParams.set('ip_address', String(ip_address || TRAVELOPRO_DEFAULT_IP));
+    urlObj.searchParams.set('access', String(access || TRAVELOPRO_DEFAULT_ACCESS));
+  }
+
+  const requestPayload =
+    method === 'POST'
+      ? injectAuth === 'body'
+        ? {
+            user_id: String(user_id),
+            user_password: String(user_password),
+            access: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+            ip_address: String(ip_address || TRAVELOPRO_DEFAULT_IP),
+            ...cleanBody,
+          }
+        : cleanBody
+      : undefined;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+  try {
+    const upstream = await fetch(urlObj.toString(), {
+      method,
+      headers: {
+        ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        Accept: 'application/json',
+      },
+      ...(requestPayload !== undefined ? { body: JSON.stringify(requestPayload) } : {}),
+      signal: controller.signal,
+    });
+
+    const rawText = await upstream.text();
+    let parsed: any = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      parsed = { rawText: rawText.slice(0, 500) };
+    }
+
+    if (!upstream.ok) {
+      const msg =
+        parsed?.status?.error ||
+        parsed?.error ||
+        parsed?.message ||
+        `Hotel API v6 returned HTTP ${upstream.status}.`;
+      const err: any = new Error(msg);
+      err.status = upstream.status;
+      throw err;
+    }
+
+    return {
+      data: parsed,
+      poolSize: hotelBaseUrls.length,
+      accessMode: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+      endpoint: endpointPath,
+    };
+  } catch (err: any) {
+    const outErr: any = new Error(err?.message || 'Hotel API v6 upstream temporarily unavailable.');
+    outErr.status = err?.status || 502;
+    throw outErr;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get('/api/travel/hotel-v6/status', (_req, res) => {
+  const baseUrls = getHotelV6BaseUrls();
+  let host = 'travelnext.works';
+  if (baseUrls[0]) {
+    try {
+      host = new URL(baseUrls[0]).hostname;
+    } catch {
+      // ignore
+    }
+  }
+  res.json({
+    configured: baseUrls.length > 0,
+    poolSize: baseUrls.length,
+    accessMode: TRAVELOPRO_DEFAULT_ACCESS,
+    baseUrlHost: host,
+    supportedOperations: [
+      'search',
+      'more-results',
+      'more-results-pagination',
+      'hotel-details',
+      'room-rates',
+      'rate-rules',
+      'book',
+      'booking-details',
+      'cancel',
+      'static-content',
+      'cities',
+      'languages',
+    ],
+    checkedAt: new Date().toISOString(),
+  });
+});
+
+app.post('/api/travel/hotel-v6/search', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const { checkin, checkout, occupancy, city_name, country_name, hotelCodes, latitude, longitude, requiredCurrency } =
+      body;
+    if (!checkin || !checkout || !Array.isArray(occupancy) || occupancy.length === 0) {
+      return res.status(400).json({ error: 'checkin, checkout, and occupancy array are required.' });
+    }
+    const hasCity = Boolean(city_name && country_name);
+    const hasHotelCodes = Array.isArray(hotelCodes) && hotelCodes.length > 0;
+    const hasGeo = latitude !== undefined && longitude !== undefined && String(latitude).trim() !== '' && String(longitude).trim() !== '';
+    if (!hasCity && !hasHotelCodes && !hasGeo) {
+      return res.status(400).json({
+        error: 'Supply either (city_name + country_name), hotelCodes array, or (latitude + longitude).',
+      });
+    }
+    const payload: Record<string, any> = {
+      checkin: String(checkin),
+      checkout: String(checkout),
+      occupancy,
+      requiredCurrency: String(requiredCurrency || 'USD').toUpperCase(),
+    };
+    if (hasCity) {
+      payload.city_name = String(city_name);
+      payload.country_name = String(country_name);
+    }
+    if (hasHotelCodes) {
+      payload.hotelCodes = hotelCodes.map((c: unknown) => String(c));
+    }
+    if (hasGeo) {
+      payload.latitude = String(latitude);
+      payload.longitude = String(longitude);
+    }
+    const result = await callTraveloproHotelV6('hotel_search', {
+      method: 'POST',
+      body: payload,
+      injectAuth: 'body',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 search failed.' });
+  }
+});
+
+app.get('/api/travel/hotel-v6/more-results', async (req, res) => {
+  try {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const nextToken = typeof req.query.nextToken === 'string' ? req.query.nextToken.trim() : '';
+    const maxResult = req.query.maxResult ? Number(req.query.maxResult) : 20;
+    if (!sessionId) {
+      return res.status(400).json({ error: 'sessionId is required.' });
+    }
+    const result = await callTraveloproHotelV6('moreResults', {
+      method: 'GET',
+      query: { sessionId, nextToken, maxResult },
+      injectAuth: 'none',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 moreResults failed.' });
+  }
+});
+
+app.get('/api/travel/hotel-v6/more-results-pagination', async (req, res) => {
+  try {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const nextToken = typeof req.query.nextToken === 'string' ? req.query.nextToken.trim() : '';
+    if (!sessionId) {
+      return res.status(400).json({ error: 'sessionId is required.' });
+    }
+    const result = await callTraveloproHotelV6('moreResultsPagination', {
+      method: 'GET',
+      query: { sessionId, nextToken },
+      injectAuth: 'none',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 pagination failed.' });
+  }
+});
+
+app.get('/api/travel/hotel-v6/hotel-details', async (req, res) => {
+  try {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const hotelId = typeof req.query.hotelId === 'string' ? req.query.hotelId.trim() : '';
+    const productId = typeof req.query.productId === 'string' ? req.query.productId.trim() : '';
+    const tokenId = typeof req.query.tokenId === 'string' ? req.query.tokenId.trim() : '';
+    if (!sessionId || !hotelId || !productId || !tokenId) {
+      return res.status(400).json({ error: 'sessionId, hotelId, productId, and tokenId are required.' });
+    }
+    const result = await callTraveloproHotelV6('hotelDetails', {
+      method: 'GET',
+      query: { sessionId, hotelId, productId, tokenId },
+      injectAuth: 'none',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 details failed.' });
+  }
+});
+
+app.post('/api/travel/hotel-v6/room-rates', async (req, res) => {
+  try {
+    const { sessionId, productId, tokenId, hotelId } = req.body || {};
+    if (!sessionId || !productId || !tokenId || !hotelId) {
+      return res.status(400).json({ error: 'sessionId, productId, tokenId, and hotelId are required.' });
+    }
+    const result = await callTraveloproHotelV6('get_room_rates', {
+      method: 'POST',
+      body: { sessionId: String(sessionId), productId: String(productId), tokenId: String(tokenId), hotelId: String(hotelId) },
+      injectAuth: 'none',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 room rates lookup failed.' });
+  }
+});
+
+app.post('/api/travel/hotel-v6/rate-rules', async (req, res) => {
+  try {
+    const { sessionId, productId, tokenId, rateBasisId } = req.body || {};
+    if (!sessionId || !productId || !tokenId || !rateBasisId) {
+      return res.status(400).json({ error: 'sessionId, productId, tokenId, and rateBasisId are required.' });
+    }
+    const result = await callTraveloproHotelV6('get_rate_rules', {
+      method: 'POST',
+      body: {
+        sessionId: String(sessionId),
+        productId: String(productId),
+        tokenId: String(tokenId),
+        rateBasisId: String(rateBasisId),
+      },
+      injectAuth: 'none',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 rate rules lookup failed.' });
+  }
+});
+
+app.post('/api/travel/hotel-v6/book', async (req, res) => {
+  try {
+    const { sessionId, productId, tokenId, rateBasisId, clientRef, customerEmail, customerPhone, bookingNote, paxDetails } =
+      req.body || {};
+    if (!sessionId || !productId || !tokenId || !rateBasisId || !Array.isArray(paxDetails) || paxDetails.length === 0) {
+      return res.status(400).json({
+        error: 'sessionId, productId, tokenId, rateBasisId, and paxDetails are required to book a hotel.',
+      });
+    }
+    const result = await callTraveloproHotelV6('hotel_book', {
+      method: 'POST',
+      body: {
+        sessionId: String(sessionId),
+        productId: String(productId),
+        tokenId: String(tokenId),
+        rateBasisId: String(rateBasisId),
+        clientRef: clientRef ? String(clientRef) : undefined,
+        customerEmail: customerEmail ? String(customerEmail).trim() : undefined,
+        customerPhone: customerPhone ? String(customerPhone).trim() : undefined,
+        bookingNote: bookingNote ? String(bookingNote).slice(0, 500) : undefined,
+        paxDetails,
+      },
+      injectAuth: 'none',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 booking failed.' });
+  }
+});
+
+app.post('/api/travel/hotel-v6/booking-details', async (req, res) => {
+  try {
+    const { supplierConfirmationNum, referenceNum } = req.body || {};
+    if (!supplierConfirmationNum || !referenceNum) {
+      return res.status(400).json({ error: 'supplierConfirmationNum and referenceNum are required.' });
+    }
+    const result = await callTraveloproHotelV6('booking_details', {
+      method: 'POST',
+      body: {
+        supplierConfirmationNum: String(supplierConfirmationNum),
+        referenceNum: String(referenceNum),
+      },
+      injectAuth: 'body',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 booking details lookup failed.' });
+  }
+});
+
+app.post('/api/travel/hotel-v6/cancel', async (req, res) => {
+  try {
+    const { supplierConfirmationNum, referenceNum } = req.body || {};
+    if (!supplierConfirmationNum || !referenceNum) {
+      return res.status(400).json({ error: 'supplierConfirmationNum and referenceNum are required.' });
+    }
+    const result = await callTraveloproHotelV6('cancel', {
+      method: 'POST',
+      body: {
+        supplierConfirmationNum: String(supplierConfirmationNum),
+        referenceNum: String(referenceNum),
+      },
+      injectAuth: 'body',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 cancellation failed.' });
+  }
+});
+
+app.get('/api/travel/hotel-v6/static-content', async (req, res) => {
+  try {
+    const from = Number(req.query.from ?? 1);
+    const to = Number(req.query.to ?? 100);
+    const city_name = typeof req.query.city_name === 'string' ? req.query.city_name.trim() : undefined;
+    const country_name = typeof req.query.country_name === 'string' ? req.query.country_name.trim() : undefined;
+    const result = await callTraveloproHotelV6('static_content', {
+      method: 'GET',
+      query: { from, to, city_name, country_name },
+      injectAuth: 'query',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 static content fetch failed.' });
+  }
+});
+
+app.get('/api/travel/hotel-v6/cities', async (req, res) => {
+  try {
+    const from = Number(req.query.from ?? 1);
+    const to = Number(req.query.to ?? 100);
+    const result = await callTraveloproHotelV6('cities', {
+      method: 'GET',
+      query: { from, to },
+      injectAuth: 'query',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 cities list fetch failed.' });
+  }
+});
+
+app.get('/api/travel/hotel-v6/languages', async (_req, res) => {
+  try {
+    const result = await callTraveloproHotelV6('languages', {
+      method: 'GET',
+      query: {},
+      injectAuth: 'query',
+    });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 languages list fetch failed.' });
+  }
+});
+
+// 5b-6d. Travelopro Car Rental & Transfers API v1 Proxy (Cities/Locations, Search, Rate Rules, Pre-Book, Book, Details & Cancel)
+function getCarV1BaseUrls(): string[] {
+  const configured = collectSecretKeyPool([
+    /^(?:TRAVELOPRO_CAR|CAR_API)_(?:BASE_?)?URLS?(?:_.*)?$/i,
+  ]).filter((u) => isSafeHttpsUrl(u));
+  return configured.length > 0 ? configured : ['https://travelnext.works/api/car-api-v1'];
+}
+
+async function callTraveloproCarV1(
+  endpointPath: string,
+  rawBody: Record<string, any> = {},
+  options: { injectAuth?: boolean } = {}
+) {
+  const { injectAuth = true } = options;
+  const { user_id, user_password, access, ip_address, ...cleanBody } = rawBody || {};
+  carV1RotationCount += 1;
+
+  if (injectAuth && (!user_id || !user_password)) {
+    const err: any = new Error(
+      'Travelopro Car API v1 credentials (user_id and user_password) are required for authenticated requests.'
+    );
+    err.status = 503;
+    throw err;
+  }
+
+  const carBaseUrls = getCarV1BaseUrls();
+  const baseUrl = carBaseUrls[0].replace(/\/+$/, '');
+  const targetUrl = `${baseUrl}/${endpointPath.replace(/^\/+/, '')}`;
+  const payload = injectAuth
+    ? {
+        user_id: String(user_id),
+        user_password: String(user_password),
+        access: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+        ip_address: String(ip_address || TRAVELOPRO_DEFAULT_IP),
+        ...cleanBody,
+      }
+    : cleanBody;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+  try {
+    const upstream = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    const rawText = await upstream.text();
+    let parsed: any = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      parsed = { rawText: rawText.slice(0, 500) };
+    }
+
+    if (!upstream.ok) {
+      const msg =
+        parsed?.status?.error ||
+        parsed?.error ||
+        parsed?.message ||
+        `Car API v1 returned HTTP ${upstream.status}.`;
+      const err: any = new Error(msg);
+      err.status = upstream.status;
+      throw err;
+    }
+
+    return {
+      data: parsed,
+      poolSize: carBaseUrls.length,
+      accessMode: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+      endpoint: endpointPath,
+    };
+  } catch (err: any) {
+    const outErr: any = new Error(err?.message || 'Car API v1 upstream temporarily unavailable.');
+    outErr.status = err?.status || 502;
+    throw outErr;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get('/api/travel/car-v1/status', (_req, res) => {
+  const baseUrls = getCarV1BaseUrls();
+  let host = 'travelnext.works';
+  if (baseUrls[0]) {
+    try {
+      host = new URL(baseUrls[0]).hostname;
+    } catch {
+      // ignore
+    }
+  }
+  res.json({
+    configured: baseUrls.length > 0,
+    poolSize: baseUrls.length,
+    accessMode: TRAVELOPRO_DEFAULT_ACCESS,
+    baseUrlHost: host,
+    supportedOperations: [
+      'countries',
+      'locations',
+      'search',
+      'rate-rules',
+      'pre-book',
+      'book',
+      'booking-details',
+      'cancel',
+    ],
+    checkedAt: new Date().toISOString(),
+  });
+});
+
+app.post('/api/travel/car-v1/countries', async (_req, res) => {
+  try {
+    const result = await callTraveloproCarV1('country_list', {}, { injectAuth: true });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Car v1 countries fetch failed.' });
+  }
+});
+
+app.post('/api/travel/car-v1/locations', async (_req, res) => {
+  try {
+    const result = await callTraveloproCarV1('car_locations', {}, { injectAuth: true });
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Car v1 locations fetch failed.' });
+  }
+});
+
+app.post('/api/travel/car-v1/search', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const {
+      pickup_id,
+      dropoff_id,
+      pickup_date,
+      pickup_time = '10:00',
+      dropoff_date,
+      dropoff_time = '10:00',
+      driver_age = '25',
+      country_res = 'ZA',
+      currency = 'USD',
+    } = body;
+
+    if (!pickup_id || !dropoff_id || !pickup_date || !dropoff_date) {
+      return res.status(400).json({
+        error: 'pickup_id, dropoff_id, pickup_date, and dropoff_date are required for car rental search.',
+      });
+    }
+
+    const result = await callTraveloproCarV1(
+      'car_search',
+      {
+        pickup_id: String(pickup_id),
+        dropoff_id: String(dropoff_id),
+        pickup_date: String(pickup_date),
+        pickup_time: String(pickup_time),
+        dropoff_date: String(dropoff_date),
+        dropoff_time: String(dropoff_time),
+        driver_age: String(driver_age),
+        country_res: String(country_res).toUpperCase(),
+        currency: String(currency).toUpperCase(),
+      },
+      { injectAuth: true }
+    );
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Car v1 search failed.' });
+  }
+});
+
+app.post('/api/travel/car-v1/rate-rules', async (req, res) => {
+  try {
+    const { session_id, reference_id } = req.body || {};
+    if (!session_id || !reference_id) {
+      return res.status(400).json({ error: 'Both session_id and reference_id are required.' });
+    }
+    const result = await callTraveloproCarV1(
+      'car_rate_rules',
+      { session_id: String(session_id), reference_id: String(reference_id) },
+      { injectAuth: false }
+    );
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Car v1 rate rules lookup failed.' });
+  }
+});
+
+app.post('/api/travel/car-v1/pre-book', async (req, res) => {
+  try {
+    const { session_id, reference_id, first_name, last_name } = req.body || {};
+    if (!session_id || !reference_id || !first_name || !last_name) {
+      return res.status(400).json({
+        error: 'session_id, reference_id, first_name, and last_name are required for car pre-booking.',
+      });
+    }
+    const result = await callTraveloproCarV1(
+      'car_pre_book',
+      {
+        session_id: String(session_id),
+        reference_id: String(reference_id),
+        first_name: String(first_name).trim(),
+        last_name: String(last_name).trim(),
+      },
+      { injectAuth: false }
+    );
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Car v1 pre-book failed.' });
+  }
+});
+
+app.post('/api/travel/car-v1/book', async (req, res) => {
+  try {
+    const {
+      session_id,
+      reference_id,
+      client_reference,
+      remark,
+      no_of_passenger,
+      pax_details,
+      payment_details,
+      airline_details,
+    } = req.body || {};
+
+    if (!session_id || !reference_id || !pax_details) {
+      return res.status(400).json({
+        error: 'session_id, reference_id, and pax_details are required to book a car.',
+      });
+    }
+
+    if (payment_details && typeof payment_details === 'object') {
+      const cardNoDigits = String(payment_details.card_no || '').replace(/\D/g, '');
+      const cardCvv = String(payment_details.card_cvv || '').replace(/\D/g, '');
+      const expiryDate = String(payment_details.expiry_date || '').replace(/\D/g, '');
+      if (cardNoDigits && (!isValidLuhn(cardNoDigits) || (payment_details.card_code === 'VI' && !cardNoDigits.startsWith('4')))) {
+        return res.status(400).json({
+          error: 'Payment card failed Luhn / Visa BIN validation.',
+        });
+      }
+      if (cardCvv && (cardCvv.length < 3 || cardCvv.length > 4)) {
+        return res.status(400).json({ error: 'Card CVV must be 3 or 4 digits.' });
+      }
+      if (expiryDate && !/^(0[1-9]|1[0-2])\d{2}$/.test(expiryDate)) {
+        return res.status(400).json({ error: 'Card expiry_date must be MMYY.' });
+      }
+    }
+
+    const result = await callTraveloproCarV1(
+      'car_book',
+      {
+        session_id: String(session_id),
+        reference_id: String(reference_id),
+        client_reference: client_reference ? String(client_reference) : undefined,
+        remark: remark ? String(remark).slice(0, 500) : undefined,
+        no_of_passenger: no_of_passenger ? String(no_of_passenger) : '1',
+        pax_details,
+        payment_details,
+        airline_details,
+      },
+      { injectAuth: false }
+    );
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Car v1 booking failed.' });
+  }
+});
+
+app.post('/api/travel/car-v1/booking-details', async (req, res) => {
+  try {
+    const { confirmation_id } = req.body || {};
+    if (!confirmation_id) {
+      return res.status(400).json({ error: 'confirmation_id is required.' });
+    }
+    const result = await callTraveloproCarV1(
+      'car_booking_details',
+      { confirmation_id: String(confirmation_id) },
+      { injectAuth: true }
+    );
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Car v1 booking details lookup failed.' });
+  }
+});
+
+app.post('/api/travel/car-v1/cancel', async (req, res) => {
+  try {
+    const { confirmation_id } = req.body || {};
+    if (!confirmation_id) {
+      return res.status(400).json({ error: 'confirmation_id is required.' });
+    }
+    const result = await callTraveloproCarV1(
+      'car_cancel',
+      { confirmation_id: String(confirmation_id) },
+      { injectAuth: true }
+    );
+    res.json(result.data);
+  } catch (err: any) {
+    res.status(err?.status || 502).json({ error: err?.message || 'Car v1 cancellation failed.' });
+  }
+});
+
 // 5b-7. Ranked Crime Cities Safety Index (for Neighborhood Explorer & Property safety benchmarking)
 app.get('/api/neighborhood/safety-index', async (req, res) => {
   const city = typeof req.query.city === 'string' ? req.query.city.trim().slice(0, 80) : '';
@@ -3319,6 +4280,7 @@ function buildRotationStatusPayload() {
     twilioKeyPoolSize: twilioKeys.length,
     meetingBaasKeyPoolSize: meetingBaasKeys.length,
     pwPushUrlPoolSize: pwPushUrls.length,
+    flightGdsPoolSize: 0,
     aiConfigured: hasAnyTextAiConfigured(),
     geminiConfigured: getGeminiApiKeys().length > 0,
     openAiConfigured: openAiKeys.length > 0,
@@ -3331,6 +4293,7 @@ function buildRotationStatusPayload() {
     twilioConfigured: twilioKeys.length > 0,
     meetingBaasConfigured: meetingBaasKeys.length > 0,
     pwPushConfigured: pwPushUrls.length > 0,
+    flightGdsConfigured: false,
     rotationCounters: {
       flightTracker: flightTrackerRotationIdx,
       visaAdvisor: visaAdvisorRotationIdx,
@@ -3343,6 +4306,9 @@ function buildRotationStatusPayload() {
       openAi: openAiRotationCount,
       openRouter: openRouterRotationCount,
       alternativeAi: alternativeAiRotationCount,
+      flightGds: flightGdsRotationCount,
+      hotelV6: hotelV6RotationCount,
+      carV1: carV1RotationCount,
     },
     channels: Array.from(rapidHostHealth.values()).map((h, idx) => ({
       channel: `feed-${idx + 1}`,
@@ -3911,7 +4877,7 @@ app.post('/api/integrations/newsletter/subscribe', async (req, res) => {
 const ALLOWED_PAYMENT_CATEGORIES = new Set(['flight', 'short-stay', 'car-hire']);
 const ALLOWED_PAYMENT_METHODS = new Set([
   'Card',
-  'Ozow Instant EFT',
+  'Direct Bank EFT',
   'Payflex (Pay in 4)',
   'M-Pesa / Mobile Money',
   'Pay later (mobicred)',
@@ -3966,13 +4932,412 @@ function maskBankIdentifier(value: string, visiblePrefix = 4, visibleSuffix = 4)
   return `•••• •••• ${cleaned.slice(-visibleSuffix)}`;
 }
 
+const DEFAULT_VISA_PAV_URL = 'https://sandbox.api.visa.com/pav/v1/cardvalidation';
+
+function getVisaPavConfig() {
+  const configuredUrls = collectSecretKeyPool([
+    /^VISA_PAV_URLS?(?:_.*)?$/i,
+    /^VISA_CARD_VALIDATION_URLS?(?:_.*)?$/i,
+  ]).filter((u) => isSafeHttpsUrl(u));
+  const pavUrl = configuredUrls[0] || DEFAULT_VISA_PAV_URL;
+
+  const apiKeys = collectSecretKeyPool(
+    [/^VISA_(?:PAV|DIRECT)(?:_API)?_KEYS?(?:_.*)?$/i],
+    [/URL/i, /SECRET/i, /USER_ID/i]
+  ).filter((token) => !/^https?:\/\//i.test(token));
+
+  const sharedSecrets = collectSecretKeyPool([
+    /^VISA_(?:PAV_)?SHARED_SECRETS?(?:_.*)?$/i,
+  ]).filter((token) => !/^https?:\/\//i.test(token));
+
+  const acquirerBin = (process.env.VISA_ACQUIRER_BIN || '408123').replace(/\D/g, '') || '408123';
+  const acquirerCountryCode =
+    (process.env.VISA_ACQUIRER_COUNTRY_CODE || '840').replace(/\D/g, '') || '840';
+
+  return {
+    pavUrl,
+    apiKey: apiKeys[0] || '',
+    sharedSecret: sharedSecrets[0] || '',
+    liveConfigured: Boolean(apiKeys[0] && sharedSecrets[0]),
+    acquirerBin,
+    acquirerCountryCode,
+  };
+}
+
+function buildVisaXPayToken(
+  resourcePath: string,
+  queryString: string,
+  requestBody: string,
+  sharedSecret: string
+): string {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const preHashString = `${timestamp}${resourcePath}${queryString}${requestBody}`;
+  const hashString = crypto.createHmac('sha256', sharedSecret).update(preHashString).digest('hex');
+  return `xv2:${timestamp}:${hashString}`;
+}
+
+function normalizeCardExpiryToYyMm(rawExpiry?: string): {
+  valid: boolean;
+  yyMm?: string;
+  reason?: string;
+} {
+  if (!rawExpiry || !String(rawExpiry).trim()) {
+    return { valid: true };
+  }
+  const cleaned = String(rawExpiry).trim();
+  const digits = cleaned.replace(/\D/g, '');
+  let month = 0;
+  let fullYear = 0;
+
+  if (/^\d{2}\/\d{2}$/.test(cleaned)) {
+    month = Number(cleaned.slice(0, 2));
+    fullYear = 2000 + Number(cleaned.slice(3, 5));
+  } else if (/^\d{2}\/\d{4}$/.test(cleaned)) {
+    month = Number(cleaned.slice(0, 2));
+    fullYear = Number(cleaned.slice(3, 7));
+  } else if (digits.length === 4) {
+    const firstTwo = Number(digits.slice(0, 2));
+    const lastTwo = Number(digits.slice(2, 4));
+    if (firstTwo >= 1 && firstTwo <= 12) {
+      // MMYY input
+      month = firstTwo;
+      fullYear = 2000 + lastTwo;
+    } else if (lastTwo >= 1 && lastTwo <= 12) {
+      // YYMM input
+      fullYear = 2000 + firstTwo;
+      month = lastTwo;
+    }
+  } else if (digits.length === 6) {
+    month = Number(digits.slice(0, 2));
+    fullYear = Number(digits.slice(2, 6));
+  }
+
+  if (month < 1 || month > 12 || fullYear < 2000) {
+    return { valid: false, reason: 'Card expiry must be formatted as MM/YY (valid month 01-12).' };
+  }
+
+  const now = new Date();
+  const currentYm = now.getFullYear() * 100 + (now.getMonth() + 1);
+  const cardYm = fullYear * 100 + month;
+  if (cardYm < currentYm) {
+    return { valid: false, reason: 'Card expiry date is in the past.' };
+  }
+
+  const yy = String(fullYear % 100).padStart(2, '0');
+  const mm = String(month).padStart(2, '0');
+  return { valid: true, yyMm: `${yy}${mm}` };
+}
+
+function detectCardBrandFromDigits(digits: string): { brand: string; isVisa: boolean } {
+  if (/^4/.test(digits)) return { brand: 'Visa', isVisa: true };
+  if (/^(5[1-5]|2[2-7])/.test(digits)) return { brand: 'Mastercard', isVisa: false };
+  if (/^3[47]/.test(digits)) return { brand: 'American Express', isVisa: false };
+  if (/^(506|650)/.test(digits)) return { brand: 'Verve', isVisa: false };
+  if (/^(6011|65|64[4-9])/.test(digits)) return { brand: 'Discover', isVisa: false };
+  return { brand: 'Card', isVisa: false };
+}
+
+async function runVisaPavCardValidation(params: {
+  cardNumber: string;
+  cardExpiry?: string;
+  cardCvv?: string;
+  city?: string;
+  country?: string;
+  requireVisaBrand?: boolean;
+}) {
+  const digits = String(params.cardNumber || '').replace(/\D/g, '');
+  if (digits.length < 13 || digits.length > 19 || !isValidLuhn(digits)) {
+    const err: any = new Error('Card number failed ISO/Luhn validation (must be 13-19 valid digits).');
+    err.status = 400;
+    throw err;
+  }
+
+  const { brand, isVisa } = detectCardBrandFromDigits(digits);
+  if (params.requireVisaBrand && !isVisa) {
+    const err: any = new Error(`Detected ${brand}. Only Visa cards (BIN starting with 4) are eligible here.`);
+    err.status = 400;
+    throw err;
+  }
+
+  const expiryCheck = normalizeCardExpiryToYyMm(params.cardExpiry);
+  if (!expiryCheck.valid) {
+    const err: any = new Error(expiryCheck.reason || 'Invalid card expiration date.');
+    err.status = 400;
+    throw err;
+  }
+
+  const cleanCvv = params.cardCvv ? String(params.cardCvv).replace(/\D/g, '') : '';
+  if (cleanCvv && (cleanCvv.length < 3 || cleanCvv.length > 4)) {
+    const err: any = new Error('Card CVV2 must be 3 or 4 numeric digits.');
+    err.status = 400;
+    throw err;
+  }
+
+  const pavConfig = getVisaPavConfig();
+  const cardLast4 = digits.slice(-4);
+  const verificationRef = `AFR-PAV-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+  if (!pavConfig.liveConfigured) {
+    return {
+      ok: true,
+      valid: true,
+      mode: 'local-precheck' as const,
+      endpoint: pavConfig.pavUrl,
+      livePavAttempted: false,
+      cardBrand: brand,
+      isVisa,
+      cardLast4,
+      expiryYyMm: expiryCheck.yyMm,
+      actionCode: '00',
+      approvalCode: undefined as string | undefined,
+      cvv2ResultCode: cleanCvv ? 'PRECHECK_FORMAT_OK' : undefined,
+      responseCode: 'PRECHECK_OK',
+      transactionIdentifier: undefined as string | undefined,
+      verificationRef,
+      message: `Card •••• ${cardLast4} (${brand}) passed Luhn, BIN, and expiry validation. Set VISA_DIRECT_API_KEY and VISA_PAV_SHARED_SECRET on the server to execute live calls against ${pavConfig.pavUrl}.`,
+    };
+  }
+
+  const urlObj = new URL(pavConfig.pavUrl);
+  const resourcePath = urlObj.pathname.replace(/^\/+/, '');
+  const queryString = `apikey=${pavConfig.apiKey}`;
+  urlObj.searchParams.set('apikey', pavConfig.apiKey);
+
+  const acceptorCity = (params.city || 'Johannesburg').trim().slice(0, 25) || 'Johannesburg';
+  const acceptorCountryRaw = (params.country || 'ZAF').trim().toUpperCase();
+  const acceptorCountry =
+    acceptorCountryRaw.length === 3
+      ? acceptorCountryRaw
+      : acceptorCountryRaw === 'SOUTH AFRICA'
+      ? 'ZAF'
+      : acceptorCountryRaw === 'KENYA'
+      ? 'KEN'
+      : acceptorCountryRaw === 'NIGERIA'
+      ? 'NGA'
+      : acceptorCountryRaw === 'GHANA'
+      ? 'GHA'
+      : acceptorCountryRaw === 'UNITED KINGDOM'
+      ? 'GBR'
+      : 'USA';
+
+  const requestPayload: Record<string, any> = {
+    acquirerBin: pavConfig.acquirerBin,
+    acquirerCountryCode: pavConfig.acquirerCountryCode,
+    primaryAccountNumber: digits,
+    ...(expiryCheck.yyMm ? { cardExpiryDate: expiryCheck.yyMm } : {}),
+    ...(cleanCvv ? { cardCvv2Value: cleanCvv } : {}),
+    cardAcceptor: {
+      idCode: 'AFRIESTATE0001',
+      name: 'AfriEstate Payment Validation',
+      terminalId: 'AFRI0001',
+      city: acceptorCity,
+      state: 'GP',
+      country: acceptorCountry,
+    },
+  };
+
+  const bodyStr = JSON.stringify(requestPayload);
+  const xPayToken = buildVisaXPayToken(resourcePath, queryString, bodyStr, pavConfig.sharedSecret);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const upstream = await fetch(urlObj.toString(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'x-pay-token': xPayToken,
+      },
+      body: bodyStr,
+      signal: controller.signal,
+    });
+
+    const rawText = await upstream.text();
+    let parsed: any = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      parsed = { rawText: rawText.slice(0, 400) };
+    }
+
+    if (!upstream.ok) {
+      const upstreamMsg =
+        parsed?.responseStatus?.message ||
+        parsed?.errorMessage ||
+        parsed?.message ||
+        `Visa PAV API returned HTTP ${upstream.status}.`;
+      const err: any = new Error(upstreamMsg);
+      err.status = upstream.status >= 400 && upstream.status < 500 ? 400 : 502;
+      throw err;
+    }
+
+    const actionCode = String(parsed?.actionCode || '');
+    const approved = actionCode === '00' || actionCode === '85';
+    if (actionCode && !approved) {
+      const err: any = new Error(
+        `Visa PAV declined card validation (actionCode ${actionCode}${
+          parsed?.cvv2ResultCode ? `, cvv2 ${parsed.cvv2ResultCode}` : ''
+        }).`
+      );
+      err.status = 400;
+      throw err;
+    }
+
+    return {
+      ok: true,
+      valid: true,
+      mode: 'visa-pav-sandbox' as const,
+      endpoint: pavConfig.pavUrl,
+      livePavAttempted: true,
+      cardBrand: brand,
+      isVisa,
+      cardLast4,
+      expiryYyMm: expiryCheck.yyMm,
+      actionCode: actionCode || '00',
+      approvalCode: parsed?.approvalCode ? String(parsed.approvalCode) : undefined,
+      cvv2ResultCode: parsed?.cvv2ResultCode ? String(parsed.cvv2ResultCode) : undefined,
+      responseCode: parsed?.responseCode ? String(parsed.responseCode) : '00',
+      transactionIdentifier: parsed?.transactionIdentifier
+        ? String(parsed.transactionIdentifier)
+        : undefined,
+      verificationRef,
+      message: `Visa PAV verified card •••• ${cardLast4} (${brand}) via ${pavConfig.pavUrl}${
+        parsed?.approvalCode ? ` · Approval ${parsed.approvalCode}` : ''
+      }.`,
+    };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr: any = new Error('Visa PAV card validation request timed out.');
+      timeoutErr.status = 504;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const DEFAULT_VISA_DIRECT_BASE_URL = 'https://sandbox.api.visa.com';
+
+function getVisaDirectConfig() {
+  const baseUrls = collectSecretKeyPool([
+    /^VISA_DIRECT_BASE_URLS?(?:_.*)?$/i,
+  ]).filter((u) => isSafeHttpsUrl(u));
+  const baseUrl = (baseUrls[0] || DEFAULT_VISA_DIRECT_BASE_URL).replace(/\/+$/, '');
+
+  const apiKeys = collectSecretKeyPool(
+    [/^VISA_(?:DIRECT|PAV)(?:_API)?_KEYS?(?:_.*)?$/i],
+    [/URL/i, /SECRET/i, /USER_ID/i]
+  ).filter((token) => !/^https?:\/\//i.test(token));
+
+  const sharedSecrets = collectSecretKeyPool([
+    /^VISA_(?:DIRECT|PAV)?_?SHARED_SECRETS?(?:_.*)?$/i,
+  ]).filter((token) => !/^https?:\/\//i.test(token));
+
+  return {
+    baseUrl,
+    apiKey: apiKeys[0] || '',
+    sharedSecret: sharedSecrets[0] || '',
+    liveConfigured: Boolean(apiKeys[0] && sharedSecrets[0]),
+  };
+}
+
+async function callVisaDirectSandboxApi(options: {
+  method: 'GET' | 'POST';
+  resourcePath: string;
+  queryParams?: Record<string, string | number | undefined>;
+  body?: Record<string, any>;
+}) {
+  const cfg = getVisaDirectConfig();
+  const normalizedPath = options.resourcePath.replace(/^\/+/, '');
+  const fullTargetUrl = `${cfg.baseUrl}/${normalizedPath}`;
+
+  if (!cfg.liveConfigured) {
+    const err: any = new Error(
+      `Visa Direct credentials (VISA_DIRECT_API_KEY and VISA_DIRECT_SHARED_SECRET) are not configured on the server for ${fullTargetUrl}.`
+    );
+    err.status = 503;
+    err.endpoint = fullTargetUrl;
+    throw err;
+  }
+
+  const urlObj = new URL(fullTargetUrl);
+  const queryEntries: Array<[string, string]> = [['apikey', cfg.apiKey]];
+  for (const [k, v] of Object.entries(options.queryParams || {})) {
+    if (v !== undefined && String(v).trim() !== '' && k !== 'apikey') {
+      queryEntries.push([k, String(v).trim()]);
+    }
+  }
+  queryEntries.sort(([a], [b]) => a.localeCompare(b));
+  for (const [k, v] of queryEntries) {
+    urlObj.searchParams.set(k, v);
+  }
+  const queryString = queryEntries.map(([k, v]) => `${k}=${v}`).join('&');
+  const bodyStr = options.method === 'POST' ? JSON.stringify(options.body || {}) : '';
+  const xPayToken = buildVisaXPayToken(normalizedPath, queryString, bodyStr, cfg.sharedSecret);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const upstream = await fetch(urlObj.toString(), {
+      method: options.method,
+      headers: {
+        ...(options.method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        Accept: 'application/json',
+        'x-pay-token': xPayToken,
+      },
+      ...(options.method === 'POST' ? { body: bodyStr } : {}),
+      signal: controller.signal,
+    });
+
+    const rawText = await upstream.text();
+    let parsed: any = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      parsed = { rawText: rawText.slice(0, 500) };
+    }
+
+    if (!upstream.ok) {
+      const msg =
+        parsed?.responseStatus?.message ||
+        parsed?.errorMessage ||
+        parsed?.message ||
+        `Visa Direct API returned HTTP ${upstream.status}.`;
+      const err: any = new Error(msg);
+      err.status = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502;
+      err.endpoint = fullTargetUrl;
+      err.details = parsed;
+      throw err;
+    }
+
+    return {
+      ok: true,
+      endpoint: fullTargetUrl,
+      data: parsed,
+    };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr: any = new Error('Visa Direct API request timed out.');
+      timeoutErr.status = 504;
+      timeoutErr.endpoint = fullTargetUrl;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function getVisaPaymentCapabilities() {
-  const hasVisaDeveloper = Boolean(
-    process.env.VISA_DEVELOPER_USER_ID?.trim() && process.env.VISA_DEVELOPER_PASSWORD?.trim()
-  );
+  const pavConfig = getVisaPavConfig();
+  const directConfig = getVisaDirectConfig();
+  const hasVisaDeveloper = Boolean(process.env.VISA_DEVELOPER_USER_ID?.trim());
   const hasVisaDirect = Boolean(process.env.VISA_DIRECT_API_KEY?.trim());
   const hasGatewayUrl = Boolean(process.env.VISA_GATEWAY_URL?.trim());
-  const liveVisaGatewayConfigured = hasVisaDeveloper || hasVisaDirect || hasGatewayUrl;
+  const liveVisaGatewayConfigured =
+    pavConfig.liveConfigured || directConfig.liveConfigured || hasVisaDeveloper || hasVisaDirect || hasGatewayUrl;
 
   return {
     visaSupported: true,
@@ -3980,7 +5345,33 @@ function getVisaPaymentCapabilities() {
       | 'live-gateway'
       | 'sandbox-verified',
     liveVisaGatewayConfigured,
+    pavCardValidationUrl: pavConfig.pavUrl,
+    pavLiveConfigured: pavConfig.liveConfigured,
+    visaDirectBaseUrl: directConfig.baseUrl,
+    visaDirectLiveConfigured: directConfig.liveConfigured,
+    visaDirectEndpoints: {
+      adjustment: `${directConfig.baseUrl}/visadirect/v1/adjustment`,
+      cancelTransfer: `${directConfig.baseUrl}/visadirect/fundstransfer/cancel`,
+      reverseTransaction: `${directConfig.baseUrl}/visadirect/fundstransfer/v1/reversefundstransactions`,
+      mvisaMerchantStatus: `${directConfig.baseUrl}/visadirect/mvisa/v1/mr/{statusIdentifier}`,
+      mvisaCashInStatus: `${directConfig.baseUrl}/visadirect/mvisa/v1/cashinpushpayments/{statusIdentifier}`,
+      transactionQuery: `${directConfig.baseUrl}/visadirect/v1/transactionquery`,
+      transactionDataReport: `${directConfig.baseUrl}/visadirect/reports/v1/transactiondata`,
+      aliasInquiry: `${directConfig.baseUrl}/visaaliasdirectory/v1/aliasinquiry`,
+    },
+    visaPayoutsEndpoints: {
+      managedLiquidityFxQuotes: `${directConfig.baseUrl}/visapayouts/managedLiquidityFX/v1/quotes`,
+      payoutStatusV2: `${directConfig.baseUrl}/visapayouts/v2/payouts/{payoutId}`,
+      payoutMetadataV3: `${directConfig.baseUrl}/visapayouts/v3/payouts/metadata`,
+      createPayoutV3: `${directConfig.baseUrl}/visapayouts/v3/payouts`,
+    },
     visaRails: [
+      {
+        id: 'visa_pav_card_validation',
+        label: 'Visa Payment Account Validation (PAV v1)',
+        description: `Real-time PAN, expiry, and CVV2 account validation integrated with ${pavConfig.pavUrl}.`,
+        status: pavConfig.liveConfigured ? 'Live Sandbox X-Pay Ready' : 'Precheck Ready',
+      },
       {
         id: 'visa_checkout_acceptance',
         label: 'Visa Card Acceptance',
@@ -3989,9 +5380,14 @@ function getVisaPaymentCapabilities() {
       },
       {
         id: 'visa_direct_push',
-        label: 'Visa Direct Push-to-Card',
-        description: 'Fast payouts directly to eligible Visa Debit or Commercial Visa cards (BIN ^4, Luhn verified).',
-        status: hasVisaDirect || hasVisaDeveloper ? 'Live Gateway Ready' : 'Checksum Verified',
+        label: 'Visa Direct Push-to-Card, Account & Wallet Payouts',
+        description:
+          'Direct push payouts, Account & Wallet (v3 payouts, v2 status, v3 metadata, Managed Liquidity FX quotes), AFT reversals, OCT cancellations, adjustments, mVisa status, reporting & Alias Inquiry.',
+        status: directConfig.liveConfigured
+          ? 'Live Sandbox X-Pay Ready'
+          : hasVisaDirect || hasVisaDeveloper
+          ? 'Live Gateway Ready'
+          : 'Checksum Verified',
       },
       {
         id: 'bank_iban_visa_settlement',
@@ -4001,13 +5397,13 @@ function getVisaPaymentCapabilities() {
       },
     ],
     supportedCorridors: [
-      { country: 'South Africa', currency: 'ZAR', rails: 'Visa Checkout · Local EFT · Visa Direct' },
-      { country: 'Kenya', currency: 'KES', rails: 'Visa Checkout · Local EFT · Visa Direct' },
-      { country: 'Nigeria', currency: 'NGN', rails: 'Visa Checkout · Local EFT · Visa Direct' },
-      { country: 'Ghana', currency: 'GHS', rails: 'Visa Checkout · Local EFT · Visa Direct' },
-      { country: 'Morocco', currency: 'MAD', rails: 'Visa Checkout · IBAN/SWIFT · Visa Direct' },
-      { country: 'Mauritius', currency: 'MUR', rails: 'Visa Checkout · IBAN/SWIFT · Visa Direct' },
-      { country: 'Diaspora (UK / EU / US)', currency: 'GBP / EUR / USD', rails: 'Visa Checkout · IBAN/SWIFT · Visa Direct' },
+      { country: 'South Africa', currency: 'ZAR', rails: 'Visa PAV · Visa Checkout · Local EFT · Visa Direct' },
+      { country: 'Kenya', currency: 'KES', rails: 'Visa PAV · Visa Checkout · Local EFT · Visa Direct · mVisa' },
+      { country: 'Nigeria', currency: 'NGN', rails: 'Visa PAV · Visa Checkout · Local EFT · Visa Direct' },
+      { country: 'Ghana', currency: 'GHS', rails: 'Visa PAV · Visa Checkout · Local EFT · Visa Direct' },
+      { country: 'Morocco', currency: 'MAD', rails: 'Visa PAV · Visa Checkout · IBAN/SWIFT · Visa Direct' },
+      { country: 'Mauritius', currency: 'MUR', rails: 'Visa PAV · Visa Checkout · IBAN/SWIFT · Visa Direct' },
+      { country: 'Diaspora (UK / EU / US)', currency: 'GBP / EUR / USD', rails: 'Visa PAV · Visa Checkout · IBAN/SWIFT · Visa Direct' },
     ],
     checkedAt: new Date().toISOString(),
   };
@@ -4017,10 +5413,379 @@ app.get('/api/banking/visa-capabilities', (_req, res) => {
   res.json(getVisaPaymentCapabilities());
 });
 
+app.post('/api/banking/visa-card-validation', async (req, res) => {
+  try {
+    const { cardNumber, cardExpiry, cardCvv, city, country, requireVisaBrand } = req.body || {};
+    if (typeof cardNumber !== 'string' || !cardNumber.trim()) {
+      return res.status(400).json({ error: 'cardNumber is required for Visa PAV card validation.' });
+    }
+    const result = await runVisaPavCardValidation({
+      cardNumber,
+      cardExpiry: typeof cardExpiry === 'string' ? cardExpiry : undefined,
+      cardCvv: typeof cardCvv === 'string' ? cardCvv : undefined,
+      city: typeof city === 'string' ? city : undefined,
+      country: typeof country === 'string' ? country : undefined,
+      requireVisaBrand: Boolean(requireVisaBrand),
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      valid: false,
+      error: err?.message || 'Visa PAV card validation failed.',
+    });
+  }
+});
+
+const VISA_STATUS_ID_REGEX = /^[A-Za-z0-9._-]{3,80}$/;
+
+app.post('/api/visa-direct/adjustment', async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!body || typeof body !== 'object' || (!body.transactionIdentifier && !body.systemsTraceAuditNumber && !body.retrievalReferenceNumber)) {
+      return res.status(400).json({
+        error: 'Provide transactionIdentifier, systemsTraceAuditNumber, or retrievalReferenceNumber for Visa Direct adjustment.',
+      });
+    }
+    const result = await callVisaDirectSandboxApi({
+      method: 'POST',
+      resourcePath: 'visadirect/v1/adjustment',
+      body,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Direct adjustment failed.',
+    });
+  }
+});
+
+app.post('/api/visa-direct/fundstransfer/cancel', async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!body || typeof body !== 'object' || (!body.transactionIdentifier && !body.systemsTraceAuditNumber)) {
+      return res.status(400).json({
+        error: 'Provide transactionIdentifier or systemsTraceAuditNumber to cancel a Visa Direct funds transfer.',
+      });
+    }
+    const result = await callVisaDirectSandboxApi({
+      method: 'POST',
+      resourcePath: 'visadirect/fundstransfer/cancel',
+      body,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Direct funds transfer cancellation failed.',
+    });
+  }
+});
+
+app.post('/api/visa-direct/fundstransfer/reverse', async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!body || typeof body !== 'object' || (!body.transactionIdentifier && !body.retrievalReferenceNumber)) {
+      return res.status(400).json({
+        error: 'Provide transactionIdentifier or retrievalReferenceNumber to reverse a Visa Direct funds transaction.',
+      });
+    }
+    const result = await callVisaDirectSandboxApi({
+      method: 'POST',
+      resourcePath: 'visadirect/fundstransfer/v1/reversefundstransactions',
+      body,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Direct funds transaction reversal failed.',
+    });
+  }
+});
+
+app.get('/api/visa-direct/mvisa/mr/:statusIdentifier', async (req, res) => {
+  try {
+    const statusIdentifier = String(req.params.statusIdentifier || '').trim();
+    if (!VISA_STATUS_ID_REGEX.test(statusIdentifier)) {
+      return res.status(400).json({
+        error: 'Valid statusIdentifier (3-80 alphanumeric, dot, dash, or underscore characters) is required.',
+      });
+    }
+    const result = await callVisaDirectSandboxApi({
+      method: 'GET',
+      resourcePath: `visadirect/mvisa/v1/mr/${encodeURIComponent(statusIdentifier)}`,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'mVisa merchant status lookup failed.',
+    });
+  }
+});
+
+app.get('/api/visa-direct/mvisa/cashin/:statusIdentifier', async (req, res) => {
+  try {
+    const statusIdentifier = String(req.params.statusIdentifier || '').trim();
+    if (!VISA_STATUS_ID_REGEX.test(statusIdentifier)) {
+      return res.status(400).json({
+        error: 'Valid statusIdentifier (3-80 alphanumeric, dot, dash, or underscore characters) is required.',
+      });
+    }
+    const result = await callVisaDirectSandboxApi({
+      method: 'GET',
+      resourcePath: `visadirect/mvisa/v1/cashinpushpayments/${encodeURIComponent(statusIdentifier)}`,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'mVisa cash-in push payment status lookup failed.',
+    });
+  }
+});
+
+app.get('/api/visa-direct/transaction-query', async (req, res) => {
+  try {
+    const acquiringBIN = typeof req.query.acquiringBIN === 'string' ? req.query.acquiringBIN.trim() : undefined;
+    const transactionIdentifier =
+      typeof req.query.transactionIdentifier === 'string' ? req.query.transactionIdentifier.trim() : undefined;
+    const retrievalReferenceNumber =
+      typeof req.query.retrievalReferenceNumber === 'string'
+        ? req.query.retrievalReferenceNumber.trim()
+        : undefined;
+    const statusIdentifier =
+      typeof req.query.statusIdentifier === 'string' ? req.query.statusIdentifier.trim() : undefined;
+
+    if (!transactionIdentifier && !retrievalReferenceNumber && !statusIdentifier) {
+      return res.status(400).json({
+        error: 'Provide transactionIdentifier, retrievalReferenceNumber, or statusIdentifier.',
+      });
+    }
+
+    const result = await callVisaDirectSandboxApi({
+      method: 'GET',
+      resourcePath: 'visadirect/v1/transactionquery',
+      queryParams: {
+        acquiringBIN,
+        transactionIdentifier,
+        retrievalReferenceNumber,
+        statusIdentifier,
+      },
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Direct transaction query failed.',
+    });
+  }
+});
+
+app.get('/api/visa-direct/reports/transaction-data', async (req, res) => {
+  try {
+    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
+    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
+    const acquiringBIN = typeof req.query.acquiringBIN === 'string' ? req.query.acquiringBIN.trim() : undefined;
+    const reportingId = typeof req.query.reportingId === 'string' ? req.query.reportingId.trim() : undefined;
+    const limit = req.query.limit ? String(req.query.limit) : undefined;
+    const offset = req.query.offset ? String(req.query.offset) : undefined;
+
+    const result = await callVisaDirectSandboxApi({
+      method: 'GET',
+      resourcePath: 'visadirect/reports/v1/transactiondata',
+      queryParams: {
+        startDate,
+        endDate,
+        acquiringBIN,
+        reportingId,
+        limit,
+        offset,
+      },
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Direct transaction report lookup failed.',
+    });
+  }
+});
+
+app.post('/api/visa-direct/alias-inquiry', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const hasAlias = Boolean(body.alias || body.guid || (Array.isArray(body.aliases) && body.aliases.length > 0));
+    if (!hasAlias) {
+      return res.status(400).json({
+        error: 'Provide alias, guid, or aliases array for Visa Alias Directory inquiry.',
+      });
+    }
+    const result = await callVisaDirectSandboxApi({
+      method: 'POST',
+      resourcePath: 'visaaliasdirectory/v1/aliasinquiry',
+      body,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Alias Directory inquiry failed.',
+    });
+  }
+});
+
+app.post('/api/visa-direct/payouts/fx-quotes', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const hasCurrencies = Boolean(
+      body &&
+        typeof body === 'object' &&
+        (body.sourceCurrency || body.originatorCurrency || body.sellCurrency) &&
+        (body.destinationCurrency || body.beneficiaryCurrency || body.buyCurrency)
+    );
+    if (!hasCurrencies) {
+      return res.status(400).json({
+        error:
+          'Provide sourceCurrency and destinationCurrency (e.g. USD -> ZAR) for Visa Managed Liquidity FX quote.',
+      });
+    }
+    const result = await callVisaDirectSandboxApi({
+      method: 'POST',
+      resourcePath: 'visapayouts/managedLiquidityFX/v1/quotes',
+      body,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Managed Liquidity FX quote request failed.',
+    });
+  }
+});
+
+app.get('/api/visa-direct/payouts/v2/:payoutId', async (req, res) => {
+  try {
+    const payoutId = String(req.params.payoutId || '').trim();
+    if (!VISA_STATUS_ID_REGEX.test(payoutId)) {
+      return res.status(400).json({
+        error: 'Valid payoutId (3-80 alphanumeric, dot, dash, or underscore characters) is required.',
+      });
+    }
+    const result = await callVisaDirectSandboxApi({
+      method: 'GET',
+      resourcePath: `visapayouts/v2/payouts/${encodeURIComponent(payoutId)}`,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Direct Account & Wallet v2 payout lookup failed.',
+    });
+  }
+});
+
+app.get('/api/visa-direct/payouts/metadata', async (req, res) => {
+  try {
+    const payoutMethod =
+      typeof req.query.payoutMethod === 'string' ? req.query.payoutMethod.trim() : undefined;
+    const destinationCountryCode =
+      typeof req.query.destinationCountryCode === 'string'
+        ? req.query.destinationCountryCode.trim().toUpperCase()
+        : undefined;
+    const destinationCurrencyCode =
+      typeof req.query.destinationCurrencyCode === 'string'
+        ? req.query.destinationCurrencyCode.trim().toUpperCase()
+        : undefined;
+    const sourceCountryCode =
+      typeof req.query.sourceCountryCode === 'string'
+        ? req.query.sourceCountryCode.trim().toUpperCase()
+        : undefined;
+    const sourceCurrencyCode =
+      typeof req.query.sourceCurrencyCode === 'string'
+        ? req.query.sourceCurrencyCode.trim().toUpperCase()
+        : undefined;
+    const beneficiaryType =
+      typeof req.query.beneficiaryType === 'string' ? req.query.beneficiaryType.trim() : undefined;
+
+    if (!destinationCountryCode || !destinationCurrencyCode) {
+      return res.status(400).json({
+        error:
+          'destinationCountryCode (e.g. ZAF, KEN, GBR) and destinationCurrencyCode (e.g. ZAR, KES, GBP) are required for Visa Payouts v3 metadata.',
+      });
+    }
+
+    const result = await callVisaDirectSandboxApi({
+      method: 'GET',
+      resourcePath: 'visapayouts/v3/payouts/metadata',
+      queryParams: {
+        payoutMethod,
+        destinationCountryCode,
+        destinationCurrencyCode,
+        sourceCountryCode,
+        sourceCurrencyCode,
+        beneficiaryType,
+      },
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Direct Account & Wallet v3 metadata lookup failed.',
+    });
+  }
+});
+
+app.post('/api/visa-direct/payouts/v3', async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (!body || typeof body !== 'object' || Object.keys(body).length === 0) {
+      return res.status(400).json({
+        error: 'Payout payload is required for Visa Direct Account & Wallet v3 payout.',
+      });
+    }
+    const hasCoreFields = Boolean(
+      body.clientReferenceId ||
+        (body.transactionDetail && (body.beneficiaryDetail || body.payoutMethod))
+    );
+    if (!hasCoreFields) {
+      return res.status(400).json({
+        error:
+          'Provide clientReferenceId and transactionDetail/beneficiaryDetail for Visa Direct v3 payout.',
+      });
+    }
+    const result = await callVisaDirectSandboxApi({
+      method: 'POST',
+      resourcePath: 'visapayouts/v3/payouts',
+      body,
+    });
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(err?.status || 502).json({
+      ok: false,
+      endpoint: err?.endpoint,
+      error: err?.message || 'Visa Direct Account & Wallet v3 payout submission failed.',
+    });
+  }
+});
+
 const ALLOWED_PAYOUT_RAILS = new Set(['local_eft_visa', 'bank_iban_visa', 'visa_direct_card']);
 const ALLOWED_REVENUE_CATEGORIES = new Set(['short-stay', 'car-hire', 'commissions', 'distributions']);
 
-app.post('/api/banking/validate-connection', (req, res) => {
+app.post('/api/banking/validate-connection', async (req, res) => {
   try {
     const {
       accountHolderName,
@@ -4033,6 +5798,7 @@ app.post('/api/banking/validate-connection', (req, res) => {
       iban,
       swiftBic,
       visaCardNumber,
+      visaCardExpiry,
       acceptedCategories,
     } = req.body || {};
 
@@ -4077,19 +5843,39 @@ app.post('/api/banking/validate-connection', (req, res) => {
     let cleanSwiftBic: string | undefined;
     let routingCodeMasked: string | undefined;
     let visaCardBrand = 'Visa Direct Supported';
+    let visaPavValidation:
+      | {
+          mode: 'visa-pav-sandbox' | 'local-precheck';
+          endpoint: string;
+          actionCode?: string;
+          approvalCode?: string;
+          verificationRef: string;
+        }
+      | undefined;
 
     const cleanCardDigits = typeof visaCardNumber === 'string' ? visaCardNumber.replace(/\D/g, '') : '';
     if (cleanRail === 'visa_direct_card' || cleanCardDigits.length > 0) {
-      if (!cleanCardDigits.startsWith('4') || ![13, 16, 19].includes(cleanCardDigits.length) || !isValidLuhn(cleanCardDigits)) {
-        return res.status(400).json({
-          error: 'Visa card verification failed: enter a valid 13-, 16-, or 19-digit Visa card number starting with 4.',
-        });
-      }
-      visaCardBrand = cleanCardDigits.startsWith('41') || cleanCardDigits.startsWith('45')
-        ? 'Visa Debit / Business (Luhn Verified)'
-        : 'Visa Card (Luhn Verified)';
+      const pavResult = await runVisaPavCardValidation({
+        cardNumber: cleanCardDigits,
+        cardExpiry: typeof visaCardExpiry === 'string' ? visaCardExpiry : undefined,
+        country: cleanCountry,
+        requireVisaBrand: true,
+      });
+      visaCardBrand =
+        pavResult.mode === 'visa-pav-sandbox'
+          ? `Visa Card (Visa PAV Verified · ${pavResult.actionCode || '00'})`
+          : cleanCardDigits.startsWith('41') || cleanCardDigits.startsWith('45')
+          ? 'Visa Debit / Business (Luhn & PAV Precheck Verified)'
+          : 'Visa Card (Luhn & PAV Precheck Verified)';
+      visaPavValidation = {
+        mode: pavResult.mode,
+        endpoint: pavResult.endpoint,
+        actionCode: pavResult.actionCode,
+        approvalCode: pavResult.approvalCode,
+        verificationRef: pavResult.verificationRef,
+      };
       if (cleanRail === 'visa_direct_card') {
-        accountLast4 = cleanCardDigits.slice(-4);
+        accountLast4 = pavResult.cardLast4;
       }
     }
 
@@ -4137,7 +5923,8 @@ app.post('/api/banking/validate-connection', (req, res) => {
       ibanMasked = maskBankIdentifier(cleanedIban, 4, 4);
     }
 
-    const verificationRef = `AFR-VSA-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const verificationRef =
+      visaPavValidation?.verificationRef || `AFR-VSA-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
     return res.json({
       ok: true,
@@ -4153,11 +5940,14 @@ app.post('/api/banking/validate-connection', (req, res) => {
       visaCardBrand,
       visaDirectSupported: true,
       verificationRef,
+      visaPavValidation,
       acceptedCategories: cleanCategories,
     });
   } catch (error: any) {
-    console.error('[API /api/banking/validate-connection error]:', error);
-    return res.status(500).json({ error: 'Unable to validate banking connection details.' });
+    console.error('[API /api/banking/validate-connection error]:', error?.message || 'Validation error');
+    return res.status(error?.status || 500).json({
+      error: error?.message || 'Unable to validate banking connection details.',
+    });
   }
 });
 

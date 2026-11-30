@@ -11,6 +11,7 @@ import {
     getLocalReadAlertNotificationIds,
     markLocalAlertNotificationsRead,
 } from './investmentAlerts';
+import { computeFileSha256, type DocumentSignatureMetadata } from './documentCrypto';
 
 const PUBLISHED_PROPERTIES_KEY = 'afriestate_published_properties_v1';
 const PUBLISHED_STAYS_KEY = 'afriestate_published_stays_v1';
@@ -925,6 +926,142 @@ export const authenticateUser = async (email: string, password: string): Promise
     }
 };
 
+const userProfileCacheKey = (usernameOrId: string) =>
+    `afriestate_user_profile_${usernameOrId.toLowerCase().trim() || 'default'}`;
+
+export const getLocalUserProfilePatch = (usernameOrId?: string, email?: string): Partial<User> => {
+    const keys = [usernameOrId, email].filter((v): v is string => Boolean(v && v.trim()));
+    for (const k of keys) {
+        const cached = readLocalJson<Partial<User> | null>(userProfileCacheKey(k), null);
+        if (cached && typeof cached === 'object') {
+            return cached;
+        }
+    }
+    return {};
+};
+
+export const updateUserProfile = async (
+    currentUser: User,
+    patch: Partial<User>
+): Promise<{ user: User; syncedToSupabase: boolean }> => {
+    const cleanFullName =
+        patch.fullName !== undefined ? sanitizeText(patch.fullName, 120) : currentUser.fullName;
+    const cleanPhone =
+        patch.phone !== undefined ? sanitizeText(patch.phone, 40) : currentUser.phone;
+    const cleanCountry =
+        patch.country !== undefined ? sanitizeText(patch.country, 80) : currentUser.country;
+    const cleanLocationPref =
+        patch.locationPreference !== undefined
+            ? sanitizeText(patch.locationPreference, 120)
+            : currentUser.locationPreference;
+    const cleanBudgetMin =
+        patch.budgetMin !== undefined
+            ? Number.isFinite(Number(patch.budgetMin)) && Number(patch.budgetMin) >= 0
+                ? Math.round(Number(patch.budgetMin))
+                : undefined
+            : currentUser.budgetMin;
+    const cleanBudgetMax =
+        patch.budgetMax !== undefined
+            ? Number.isFinite(Number(patch.budgetMax)) && Number(patch.budgetMax) >= 0
+                ? Math.round(Number(patch.budgetMax))
+                : undefined
+            : currentUser.budgetMax;
+    const cleanProfilePicture =
+        patch.profilePicture !== undefined ? patch.profilePicture : currentUser.profilePicture;
+    const cleanCurrency = patch.currency !== undefined ? patch.currency : currentUser.currency;
+    const clean2FA =
+        patch.has2FAEnabled !== undefined ? Boolean(patch.has2FAEnabled) : currentUser.has2FAEnabled;
+
+    const updatedUser: User = {
+        ...currentUser,
+        fullName: cleanFullName || currentUser.fullName,
+        phone: cleanPhone || undefined,
+        country: cleanCountry || undefined,
+        locationPreference: cleanLocationPref || undefined,
+        budgetMin: cleanBudgetMin,
+        budgetMax: cleanBudgetMax,
+        profilePicture: cleanProfilePicture || undefined,
+        currency: cleanCurrency,
+        has2FAEnabled: clean2FA,
+    };
+
+    const cachedPatch: Partial<User> = {
+        fullName: updatedUser.fullName,
+        phone: updatedUser.phone,
+        country: updatedUser.country,
+        locationPreference: updatedUser.locationPreference,
+        budgetMin: updatedUser.budgetMin,
+        budgetMax: updatedUser.budgetMax,
+        profilePicture: updatedUser.profilePicture,
+        currency: updatedUser.currency,
+        has2FAEnabled: updatedUser.has2FAEnabled,
+    };
+
+    if (currentUser.id) writeLocalJson(userProfileCacheKey(currentUser.id), cachedPatch);
+    if (currentUser.username) writeLocalJson(userProfileCacheKey(currentUser.username), cachedPatch);
+    if (currentUser.email) writeLocalJson(userProfileCacheKey(currentUser.email), cachedPatch);
+
+    let syncedToSupabase = false;
+    try {
+        const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+        if (authData?.user) {
+            await supabase.auth
+                .updateUser({
+                    data: {
+                        full_name: updatedUser.fullName,
+                        phone: updatedUser.phone || null,
+                        country: updatedUser.country || null,
+                        location_preference: updatedUser.locationPreference || null,
+                        budget_min: updatedUser.budgetMin ?? null,
+                        budget_max: updatedUser.budgetMax ?? null,
+                        has_2fa_enabled: Boolean(updatedUser.has2FAEnabled),
+                    },
+                })
+                .catch(() => undefined);
+        }
+
+        const fullPayload: Record<string, any> = {
+            full_name: updatedUser.fullName,
+            phone: updatedUser.phone || null,
+            country: updatedUser.country || null,
+            location_preference: updatedUser.locationPreference || null,
+            budget_min: updatedUser.budgetMin ?? null,
+            budget_max: updatedUser.budgetMax ?? null,
+            profile_picture: updatedUser.profilePicture || null,
+            has_2fa_enabled: Boolean(updatedUser.has2FAEnabled),
+        };
+        if (updatedUser.currency) {
+            fullPayload.preferred_currency = updatedUser.currency;
+        }
+
+        const matchCol = currentUser.id ? 'id' : 'username';
+        const matchVal = currentUser.id || currentUser.username;
+        const { error: updateErr } = await supabase
+            .from('profiles')
+            .update(fullPayload)
+            .eq(matchCol, matchVal);
+
+        if (!updateErr) {
+            syncedToSupabase = true;
+        } else {
+            const { error: fallbackErr } = await supabase
+                .from('profiles')
+                .update({
+                    full_name: updatedUser.fullName,
+                    phone: updatedUser.phone || null,
+                })
+                .eq(matchCol, matchVal);
+            if (!fallbackErr) {
+                syncedToSupabase = true;
+            }
+        }
+    } catch {
+        // Local profile cache preserves changes seamlessly
+    }
+
+    return { user: updatedUser, syncedToSupabase };
+};
+
 // --- Saved Properties Management (Per User) ---
 export const getSavedPropertiesForUser = async (username: string): Promise<Set<string>> => {
     try {
@@ -1250,19 +1387,49 @@ export const getInvestorDocuments = () => {
     ];
 };
 
+const docCryptoKeyForUser = (username: string) =>
+    `afriestate_doc_vault_crypto_${username.toLowerCase().trim() || 'default'}`;
+
+type StoredDocCryptoMap = Record<string, Partial<UserDocument>>;
+
+const readDocCryptoMap = (username: string): StoredDocCryptoMap =>
+    readLocalJson<StoredDocCryptoMap>(docCryptoKeyForUser(username), {});
+
+const writeDocCryptoMap = (username: string, map: StoredDocCryptoMap) => {
+    writeLocalJson(docCryptoKeyForUser(username), map);
+};
+
 export const getUserDocuments = async (username: string): Promise<UserDocument[]> => {
+    const cryptoMap = readDocCryptoMap(username);
     try {
-        const { data } = await supabase.from('user_documents').select('*').eq('username', username);
-        return data.map(d => ({
-            ...d,
-            uploadDate: d.upload_date
-        })) || [];
-    } catch (e) { return []; }
+        const { data, error } = await supabase.from('user_documents').select('*').eq('username', username);
+        if (error) throw error;
+        const remoteDocs: UserDocument[] = (data || []).map((d: any) => {
+            const extra = cryptoMap[String(d.id)] || {};
+            return {
+                ...d,
+                ...extra,
+                id: String(d.id),
+                uploadDate: Number(d.upload_date) || Date.now(),
+            };
+        });
+        if (remoteDocs.length > 0) {
+            return remoteDocs;
+        }
+    } catch {
+        // Fallback to local vault records when Supabase table is offline/unauthenticated
+    }
+
+    return Object.values(cryptoMap)
+        .filter((item): item is UserDocument => Boolean(item && item.id && item.name))
+        .sort((a, b) => (b.uploadDate || 0) - (a.uploadDate || 0));
 };
 
 export const addUserDocument = async (username: string, file: File): Promise<UserDocument> => {
     const safeName = sanitizeText(file.name, 100).replace(/[^a-zA-Z0-9._-]/g, '_') || 'document';
     let docUrl = '#';
+    const sha256Hash = await computeFileSha256(file).catch(() => undefined);
+
     try {
         const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
         const folder = authData?.user?.id || username.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -1275,24 +1442,71 @@ export const addUserDocument = async (username: string, file: File): Promise<Use
         // Fallback if storage bucket unavailable offline
     }
 
+    const docType: UserDocument['type'] = file.type.includes('pdf') || file.name.toLowerCase().endsWith('.pdf')
+        ? 'pdf'
+        : file.type.startsWith('image/')
+        ? 'image'
+        : 'doc';
+
     const newDoc = {
         name: sanitizeText(file.name, 140),
-        type: file.type.includes('pdf') ? 'pdf' : file.type.startsWith('image/') ? 'image' : 'doc',
+        type: docType,
         upload_date: Date.now(),
         url: docUrl,
         username,
     };
+
+    let createdDoc: UserDocument;
     try {
         const { data, error } = await supabase.from('user_documents').insert(newDoc).select().single();
         if (error) throw error;
-        return { ...data, uploadDate: Number(data.upload_date) || Date.now() };
+        createdDoc = {
+            ...data,
+            id: String(data.id),
+            type: docType,
+            uploadDate: Number(data.upload_date) || newDoc.upload_date,
+            sha256Hash,
+            fileSize: file.size,
+        };
     } catch (error) {
         handleError(error, 'adding document');
-        return { ...newDoc, id: `doc_${Date.now()}`, uploadDate: newDoc.upload_date } as any;
+        createdDoc = {
+            id: `doc_${Date.now()}`,
+            name: newDoc.name,
+            type: docType,
+            uploadDate: newDoc.upload_date,
+            url: docUrl,
+            sha256Hash,
+            fileSize: file.size,
+        };
     }
+
+    const map = readDocCryptoMap(username);
+    map[createdDoc.id] = createdDoc;
+    writeDocCryptoMap(username, map);
+    return createdDoc;
+};
+
+export const updateUserDocumentSignature = async (
+    username: string,
+    docId: string,
+    signatureMeta: DocumentSignatureMetadata
+): Promise<void> => {
+    const map = readDocCryptoMap(username);
+    map[docId] = {
+        ...(map[docId] || {}),
+        id: docId,
+        ...signatureMeta,
+    };
+    writeDocCryptoMap(username, map);
 };
 
 export const deleteUserDocument = async (username: string, docId: string): Promise<void> => {
+    const map = readDocCryptoMap(username);
+    if (map[docId]) {
+        delete map[docId];
+        writeDocCryptoMap(username, map);
+    }
     try {
         await supabase.from('user_documents').delete().eq('id', docId);
     } catch {}

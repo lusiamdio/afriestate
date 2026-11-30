@@ -10,6 +10,7 @@ import {
   ShieldCheckIcon,
 } from '@heroicons/react/24/outline';
 import { fetchJsonStrict } from '../../lib/http';
+import { validateVisaCardPav } from '../../lib/banking';
 import { supabase } from '../../lib/supabase';
 import { WidgetTabGroup } from '../widgets/EmbeddedWidgetToolkit';
 
@@ -56,7 +57,7 @@ interface PaymentSettlementPanelProps {
 
 const RAIL_OPTIONS = [
   { id: 'Card', label: 'Card (Visa / Mastercard)', tag: 'Instant' },
-  { id: 'Ozow Instant EFT', label: 'Ozow Instant EFT', tag: 'SA Banks' },
+  { id: 'Direct Bank EFT', label: 'Direct Bank EFT (Visa-Backed)', tag: 'Direct Bank' },
   { id: 'M-Pesa / Mobile Money', label: 'M-Pesa / Mobile Money', tag: 'Mobile' },
   { id: 'Payflex (Pay in 4)', label: 'Payflex (4x Interest-Free)', tag: 'Split' },
 ];
@@ -129,6 +130,22 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
 
     setIsSettling(true);
     try {
+      let pavMeta: Record<string, string | undefined> = {};
+      if (paymentMethod === 'Card') {
+        const pavValidation = await validateVisaCardPav({
+          cardNumber,
+          cardExpiry: cardExpiry.trim(),
+          cardCvv: cardCvv.replace(/\D/g, ''),
+        });
+        cardBrand = pavValidation.cardBrand;
+        cardLast4 = pavValidation.cardLast4;
+        pavMeta = {
+          visaPavVerificationRef: pavValidation.verificationRef,
+          visaPavMode: pavValidation.mode,
+          visaPavActionCode: pavValidation.actionCode,
+        };
+      }
+
       const settledReceipt = await fetchJsonStrict<SettlementReceipt>('/api/payments/settle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -147,9 +164,12 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
             cardBrand,
             cardExpiry: paymentMethod === 'Card' ? cardExpiry.trim() : undefined,
             mobileMoneyPhone: paymentMethod.includes('Mobile Money') ? mobileMoneyPhone.trim() : undefined,
-            bankSelected: paymentMethod === 'Ozow Instant EFT' ? bankSelected : undefined,
+            bankSelected: paymentMethod === 'Direct Bank EFT' ? bankSelected : undefined,
           },
-          metadata,
+          metadata: {
+            ...metadata,
+            ...pavMeta,
+          },
         }),
       });
 
@@ -429,7 +449,7 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
         </div>
       )}
 
-      {paymentMethod === 'Ozow Instant EFT' && (
+      {paymentMethod === 'Direct Bank EFT' && (
         <div className="p-3.5 rounded-xl bg-[#F8F7F3] dark:bg-slate-800/70 border border-[#E4E1D9] dark:border-slate-700 space-y-2">
           <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
             Select Clearing Bank for Instant Settlement

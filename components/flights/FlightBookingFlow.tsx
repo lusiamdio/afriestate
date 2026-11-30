@@ -31,6 +31,7 @@ import { useCurrency } from '../../contexts/CurrencyContext';
 import { useToast } from '../../contexts/ToastContext';
 import { generateSecureBookingRef, isValidEmail, isValidPhone, sanitizeText } from '../../lib/security';
 import { fetchJsonStrict } from '../../lib/http';
+import { validateVisaCardPav } from '../../lib/banking';
 import AirlineLogo from './AirlineLogo';
 
 export type BookingStage = 'fare' | 'travellers' | 'payment' | 'confirmed';
@@ -51,7 +52,7 @@ const SEAT_COLS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
 const PAYMENT_OPTIONS = [
   { id: 'Card', label: 'Card', badge: 'VISA / MC', markets: ['ZAR', 'NGN', 'KES', 'GHS', 'AOA', 'USD', 'EUR', 'GBP'] },
-  { id: 'Ozow Instant EFT', label: 'Ozow Instant EFT', markets: ['ZAR'] },
+  { id: 'Direct Bank EFT', label: 'Direct Bank EFT', markets: ['ZAR', 'KES', 'NGN', 'GHS'] },
   { id: 'Payflex (Pay in 4)', label: 'Payflex (Pay in 4)', markets: ['ZAR'] },
   { id: 'M-Pesa / Mobile Money', label: 'M-Pesa / Mobile Money', markets: ['KES', 'GHS', 'NGN', 'ZAR'] },
   { id: 'Pay later (mobicred)', label: 'Pay later (mobicred)', markets: ['ZAR', 'NGN'] },
@@ -244,6 +245,22 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
 
     setIsProcessingPayment(true);
     try {
+      let pavMeta: Record<string, string | undefined> = {};
+      if (paymentMethod === 'Card') {
+        const pavValidation = await validateVisaCardPav({
+          cardNumber,
+          cardExpiry: cardExpiry.trim(),
+          cardCvv: cardCvv.replace(/\D/g, ''),
+        });
+        cardBrand = pavValidation.cardBrand;
+        cardLast4 = pavValidation.cardLast4;
+        pavMeta = {
+          visaPavVerificationRef: pavValidation.verificationRef,
+          visaPavMode: pavValidation.mode,
+          visaPavActionCode: pavValidation.actionCode,
+        };
+      }
+
       const data = await fetchJsonStrict('/api/payments/settle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -268,6 +285,7 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
             departureDate: search.departDate,
             cabin: search.cabin,
             fareTier: selectedTier,
+            ...pavMeta,
           },
         }),
       });

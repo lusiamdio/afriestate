@@ -55,6 +55,8 @@ import {
   getNotifications,
   getReadNotificationIds,
   markNotificationsAsRead,
+  getLocalUserProfilePatch,
+  updateUserProfile,
 } from './lib/data';
 import type { StayPropertyProfile } from './data/stayDetailData';
 import PersonalizedMatches from './components/PersonalizedMatches';
@@ -426,15 +428,27 @@ const App: React.FC = () => {
         setIsSuperAdminLoggedIn(true);
       }
 
+      const cachedPatch = getLocalUserProfilePatch(authUser.id, authUser.email);
+      const meta = authUser.user_metadata || {};
+
       const hydratedUser: User = {
         id: authUser.id,
         username: profile?.username || authUser.email || authUser.id,
-        fullName: profile?.full_name || authUser.user_metadata?.full_name || 'AfriEstate Member',
+        fullName: cachedPatch.fullName || profile?.full_name || meta.full_name || 'AfriEstate Member',
         email: profile?.email || authUser.email || '',
         role: uiRole,
-        phone: profile?.phone || undefined,
-        profilePicture: profile?.profile_picture || undefined,
-        country: profile?.country || undefined,
+        phone: cachedPatch.phone ?? profile?.phone ?? meta.phone ?? undefined,
+        profilePicture: cachedPatch.profilePicture ?? profile?.profile_picture ?? undefined,
+        country: cachedPatch.country ?? profile?.country ?? meta.country ?? undefined,
+        locationPreference: cachedPatch.locationPreference ?? meta.location_preference ?? undefined,
+        budgetMin:
+          cachedPatch.budgetMin ??
+          (typeof meta.budget_min === 'number' ? meta.budget_min : undefined),
+        budgetMax:
+          cachedPatch.budgetMax ??
+          (typeof meta.budget_max === 'number' ? meta.budget_max : undefined),
+        has2FAEnabled: cachedPatch.has2FAEnabled ?? Boolean(meta.has_2fa_enabled),
+        currency: cachedPatch.currency,
         isVerified: Boolean(profile?.is_verified),
         kycStatus: profile?.kyc_status || undefined,
         status: profile?.status || 'Active',
@@ -1179,6 +1193,14 @@ const App: React.FC = () => {
     setIsSessionWarningOpen(false);
   };
 
+  const handleUpdateUserProfile = async (patch: Partial<User>) => {
+    if (!currentUser) return;
+    const result = await updateUserProfile(currentUser, patch);
+    setCurrentUser(result.user);
+    setSessionUser(result.user);
+    return result;
+  };
+
   const canCurrentUserPublish = (): boolean => {
     if (!currentUser) return false;
     if (currentUserOverride?.status === 'Suspended' || currentUserOverride?.status === 'Restricted') {
@@ -1869,6 +1891,7 @@ const App: React.FC = () => {
               onBackToMarketplace={() => scrollToSection('home')}
               onOpenAuth={() => openAuthPage('login', page)}
               onLogout={handleLogout}
+              onUpdateUser={handleUpdateUserProfile}
               onEditProperty={handleEditProperty}
               onDeleteProperty={handleDeleteProperty}
               onDraftReply={(inquiry) => {

@@ -388,7 +388,7 @@ CREATE TABLE IF NOT EXISTS public.payment_settlements (
   amount numeric(14, 2) NOT NULL CHECK (amount > 0),
   currency text NOT NULL DEFAULT 'ZAR',
   payment_method text NOT NULL CHECK (
-    payment_method IN ('Card', 'Ozow Instant EFT', 'Payflex (Pay in 4)', 'M-Pesa / Mobile Money', 'Pay later (mobicred)')
+    payment_method IN ('Card', 'Direct Bank EFT', 'Payflex (Pay in 4)', 'M-Pesa / Mobile Money', 'Pay later (mobicred)')
   ),
   customer_name text NOT NULL,
   customer_email text NOT NULL,

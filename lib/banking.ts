@@ -39,6 +39,7 @@ export interface ConnectPayoutAccountInput {
   iban?: string;
   swiftBic?: string;
   visaCardNumber?: string;
+  visaCardExpiry?: string;
   acceptedCategories: AcceptedRevenueCategory[];
 }
 
@@ -46,6 +47,26 @@ export interface VisaBankingCapabilities {
   visaSupported: boolean;
   settlementMode: 'live-gateway' | 'sandbox-verified';
   liveVisaGatewayConfigured: boolean;
+  pavCardValidationUrl?: string;
+  pavLiveConfigured?: boolean;
+  visaDirectBaseUrl?: string;
+  visaDirectLiveConfigured?: boolean;
+  visaDirectEndpoints?: {
+    adjustment: string;
+    cancelTransfer: string;
+    reverseTransaction: string;
+    mvisaMerchantStatus: string;
+    mvisaCashInStatus: string;
+    transactionQuery: string;
+    transactionDataReport: string;
+    aliasInquiry: string;
+  };
+  visaPayoutsEndpoints?: {
+    managedLiquidityFxQuotes: string;
+    payoutStatusV2: string;
+    payoutMetadataV3: string;
+    createPayoutV3: string;
+  };
   visaRails: Array<{
     id: string;
     label: string;
@@ -58,6 +79,138 @@ export interface VisaBankingCapabilities {
     rails: string;
   }>;
   checkedAt: string;
+}
+
+export interface VisaDirectApiResponse<T = any> {
+  ok: boolean;
+  endpoint: string;
+  data: T;
+  error?: string;
+}
+
+export interface VisaDirectAdjustmentPayload {
+  transactionIdentifier?: string;
+  systemsTraceAuditNumber?: string;
+  retrievalReferenceNumber?: string;
+  acquiringBin?: string;
+  acquirerCountryCode?: string;
+  amount?: string;
+  transactionCurrencyCode?: string;
+  localTransactionDateTime?: string;
+  reasonCode?: string;
+  [key: string]: any;
+}
+
+export interface VisaDirectCancelPayload {
+  transactionIdentifier?: string;
+  systemsTraceAuditNumber?: string;
+  retrievalReferenceNumber?: string;
+  acquiringBin?: string;
+  acquirerCountryCode?: string;
+  localTransactionDateTime?: string;
+  [key: string]: any;
+}
+
+export interface VisaDirectReversePayload {
+  transactionIdentifier?: string;
+  retrievalReferenceNumber?: string;
+  systemsTraceAuditNumber?: string;
+  acquiringBin?: string;
+  acquirerCountryCode?: string;
+  amount?: string;
+  transactionCurrencyCode?: string;
+  localTransactionDateTime?: string;
+  [key: string]: any;
+}
+
+export interface VisaDirectTransactionQueryParams {
+  acquiringBIN?: string;
+  transactionIdentifier?: string;
+  retrievalReferenceNumber?: string;
+  statusIdentifier?: string;
+}
+
+export interface VisaDirectTransactionReportParams {
+  startDate?: string;
+  endDate?: string;
+  acquiringBIN?: string;
+  reportingId?: string;
+  limit?: number | string;
+  offset?: number | string;
+}
+
+export interface VisaAliasInquiryPayload {
+  alias?: string;
+  aliasType?: string;
+  guid?: string;
+  aliases?: string[];
+  [key: string]: any;
+}
+
+export interface VisaManagedLiquidityFxQuotePayload {
+  sourceCurrency: string;
+  destinationCurrency: string;
+  sourceAmount?: number | string;
+  destinationAmount?: number | string;
+  quoteId?: string;
+  [key: string]: any;
+}
+
+export interface VisaPayoutMetadataV3Params {
+  payoutMethod?: 'B' | 'W' | string;
+  destinationCountryCode: string;
+  destinationCurrencyCode: string;
+  sourceCountryCode?: string;
+  sourceCurrencyCode?: string;
+  beneficiaryType?: 'I' | 'C' | string;
+}
+
+export interface VisaPayoutV3Payload {
+  clientReferenceId: string;
+  payoutMethod: 'B' | 'W' | string;
+  initiatingPartyId?: number | string;
+  originatorDetail?: Record<string, any>;
+  transactionDetail: {
+    clientReferenceId?: string;
+    businessApplicationId?: string;
+    purposeOfPayment?: string;
+    quoteId?: number | string;
+    transactionAmount?: number | string;
+    transactionCurrencyCode?: string;
+    settlementCurrencyCode?: string;
+    statementNarrative?: string;
+    [key: string]: any;
+  };
+  beneficiaryDetail: Record<string, any>;
+  [key: string]: any;
+}
+
+export interface VisaCardValidationInput {
+  cardNumber: string;
+  cardExpiry?: string;
+  cardCvv?: string;
+  city?: string;
+  country?: string;
+  requireVisaBrand?: boolean;
+}
+
+export interface VisaCardValidationResult {
+  ok: boolean;
+  valid: boolean;
+  mode: 'visa-pav-sandbox' | 'local-precheck';
+  endpoint: string;
+  livePavAttempted: boolean;
+  cardBrand: string;
+  isVisa: boolean;
+  cardLast4: string;
+  expiryYyMm?: string;
+  actionCode?: string;
+  approvalCode?: string;
+  cvv2ResultCode?: string;
+  responseCode?: string;
+  transactionIdentifier?: string;
+  verificationRef: string;
+  message: string;
 }
 
 interface ValidatedConnectionPayload {
@@ -126,6 +279,174 @@ const mapRowToAccount = (row: any): ConnectedPayoutAccount => ({
 export async function fetchVisaCapabilities(): Promise<VisaBankingCapabilities> {
   return fetchJsonStrict<VisaBankingCapabilities>('/api/banking/visa-capabilities', {
     timeoutMs: 8000,
+  });
+}
+
+export async function validateVisaCardPav(
+  input: VisaCardValidationInput
+): Promise<VisaCardValidationResult> {
+  return fetchJsonStrict<VisaCardValidationResult>('/api/banking/visa-card-validation', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+    timeoutMs: 15000,
+  });
+}
+
+export async function submitVisaDirectAdjustment(
+  payload: VisaDirectAdjustmentPayload
+): Promise<VisaDirectApiResponse> {
+  return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/adjustment', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeoutMs: 16000,
+  });
+}
+
+export async function cancelVisaDirectTransfer(
+  payload: VisaDirectCancelPayload
+): Promise<VisaDirectApiResponse> {
+  return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/fundstransfer/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeoutMs: 16000,
+  });
+}
+
+export async function reverseVisaDirectTransaction(
+  payload: VisaDirectReversePayload
+): Promise<VisaDirectApiResponse> {
+  return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/fundstransfer/reverse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeoutMs: 16000,
+  });
+}
+
+export async function fetchMvisaMerchantStatus(
+  statusIdentifier: string
+): Promise<VisaDirectApiResponse> {
+  return fetchJsonStrict<VisaDirectApiResponse>(
+    `/api/visa-direct/mvisa/mr/${encodeURIComponent(statusIdentifier.trim())}`,
+    { timeoutMs: 16000 }
+  );
+}
+
+export async function fetchMvisaCashInStatus(
+  statusIdentifier: string
+): Promise<VisaDirectApiResponse> {
+  return fetchJsonStrict<VisaDirectApiResponse>(
+    `/api/visa-direct/mvisa/cashin/${encodeURIComponent(statusIdentifier.trim())}`,
+    { timeoutMs: 16000 }
+  );
+}
+
+export async function queryVisaDirectTransaction(
+  params: VisaDirectTransactionQueryParams
+): Promise<VisaDirectApiResponse> {
+  const qs = new URLSearchParams();
+  if (params.acquiringBIN?.trim()) qs.set('acquiringBIN', params.acquiringBIN.trim());
+  if (params.transactionIdentifier?.trim()) {
+    qs.set('transactionIdentifier', params.transactionIdentifier.trim());
+  }
+  if (params.retrievalReferenceNumber?.trim()) {
+    qs.set('retrievalReferenceNumber', params.retrievalReferenceNumber.trim());
+  }
+  if (params.statusIdentifier?.trim()) qs.set('statusIdentifier', params.statusIdentifier.trim());
+
+  return fetchJsonStrict<VisaDirectApiResponse>(
+    `/api/visa-direct/transaction-query?${qs.toString()}`,
+    { timeoutMs: 16000 }
+  );
+}
+
+export async function fetchVisaDirectTransactionReport(
+  params: VisaDirectTransactionReportParams
+): Promise<VisaDirectApiResponse> {
+  const qs = new URLSearchParams();
+  if (params.startDate?.trim()) qs.set('startDate', params.startDate.trim());
+  if (params.endDate?.trim()) qs.set('endDate', params.endDate.trim());
+  if (params.acquiringBIN?.trim()) qs.set('acquiringBIN', params.acquiringBIN.trim());
+  if (params.reportingId?.trim()) qs.set('reportingId', params.reportingId.trim());
+  if (params.limit !== undefined && String(params.limit).trim() !== '') {
+    qs.set('limit', String(params.limit).trim());
+  }
+  if (params.offset !== undefined && String(params.offset).trim() !== '') {
+    qs.set('offset', String(params.offset).trim());
+  }
+
+  const query = qs.toString();
+  return fetchJsonStrict<VisaDirectApiResponse>(
+    `/api/visa-direct/reports/transaction-data${query ? `?${query}` : ''}`,
+    { timeoutMs: 16000 }
+  );
+}
+
+export async function inquireVisaAliasDirectory(
+  payload: VisaAliasInquiryPayload
+): Promise<VisaDirectApiResponse> {
+  return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/alias-inquiry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeoutMs: 16000,
+  });
+}
+
+export async function requestVisaManagedLiquidityFxQuote(
+  payload: VisaManagedLiquidityFxQuotePayload
+): Promise<VisaDirectApiResponse> {
+  return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/payouts/fx-quotes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeoutMs: 16000,
+  });
+}
+
+export async function fetchVisaPayoutStatusV2(
+  payoutId: string
+): Promise<VisaDirectApiResponse> {
+  return fetchJsonStrict<VisaDirectApiResponse>(
+    `/api/visa-direct/payouts/v2/${encodeURIComponent(payoutId.trim())}`,
+    { timeoutMs: 16000 }
+  );
+}
+
+export async function fetchVisaPayoutMetadataV3(
+  params: VisaPayoutMetadataV3Params
+): Promise<VisaDirectApiResponse> {
+  const qs = new URLSearchParams();
+  if (params.payoutMethod?.trim()) qs.set('payoutMethod', params.payoutMethod.trim());
+  qs.set('destinationCountryCode', params.destinationCountryCode.trim().toUpperCase());
+  qs.set('destinationCurrencyCode', params.destinationCurrencyCode.trim().toUpperCase());
+  if (params.sourceCountryCode?.trim()) {
+    qs.set('sourceCountryCode', params.sourceCountryCode.trim().toUpperCase());
+  }
+  if (params.sourceCurrencyCode?.trim()) {
+    qs.set('sourceCurrencyCode', params.sourceCurrencyCode.trim().toUpperCase());
+  }
+  if (params.beneficiaryType?.trim()) {
+    qs.set('beneficiaryType', params.beneficiaryType.trim());
+  }
+
+  return fetchJsonStrict<VisaDirectApiResponse>(
+    `/api/visa-direct/payouts/metadata?${qs.toString()}`,
+    { timeoutMs: 16000 }
+  );
+}
+
+export async function createVisaPayoutV3(
+  payload: VisaPayoutV3Payload
+): Promise<VisaDirectApiResponse> {
+  return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/payouts/v3', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeoutMs: 16000,
   });
 }
 

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowsRightLeftIcon,
   BuildingLibraryIcon,
   CheckCircleIcon,
   CreditCardIcon,
@@ -10,6 +11,7 @@ import {
   ShieldCheckIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
+import { VisaDirectOperationsPanel } from './VisaDirectOperationsPanel';
 import type { User } from '../../types';
 import {
   connectPayoutAccount,
@@ -17,11 +19,19 @@ import {
   fetchConnectedPayoutAccounts,
   fetchVisaCapabilities,
   setDefaultPayoutAccount,
+  validateVisaCardPav,
   type AcceptedRevenueCategory,
   type ConnectedPayoutAccount,
   type PayoutRailType,
   type VisaBankingCapabilities,
+  type VisaCardValidationResult,
 } from '../../lib/banking';
+import {
+  detectCreditCardType,
+  validateCreditCard,
+  validateIban,
+  validateSwiftBic,
+} from '../../lib/security';
 
 interface VisaBankingConnectPanelProps {
   user: User;
@@ -72,6 +82,7 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
   const [capabilities, setCapabilities] = useState<VisaBankingCapabilities | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [showForm, setShowForm] = useState<boolean>(false);
+  const [showVisaDirectOps, setShowVisaDirectOps] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -85,6 +96,9 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
   const [iban, setIban] = useState<string>('');
   const [swiftBic, setSwiftBic] = useState<string>('');
   const [visaCardNumber, setVisaCardNumber] = useState<string>('');
+  const [visaCardExpiry, setVisaCardExpiry] = useState<string>('');
+  const [pavResult, setPavResult] = useState<VisaCardValidationResult | null>(null);
+  const [pavChecking, setPavChecking] = useState<boolean>(false);
   const [acceptedCategories, setAcceptedCategories] = useState<AcceptedRevenueCategory[]>(defaultCategories);
 
   useEffect(() => {
@@ -127,6 +141,11 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
     );
   };
 
+  const ibanValidation = iban.trim() ? validateIban(iban) : null;
+  const swiftValidation = swiftBic.trim() ? validateSwiftBic(swiftBic) : null;
+  const cardTypeInfo = visaCardNumber.trim() ? detectCreditCardType(visaCardNumber) : null;
+  const cardValidation = visaCardNumber.trim() ? validateCreditCard(visaCardNumber) : null;
+
   const handleConnectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
@@ -135,6 +154,50 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
     if (user.isWalletFrozen) {
       setErrorMsg('Your payout wallet is currently frozen by governance review.');
       return;
+    }
+
+    if (payoutRail === 'bank_iban_visa') {
+      const ibanCheck = validateIban(iban);
+      if (!ibanCheck.valid) {
+        setErrorMsg(ibanCheck.reason || 'Invalid IBAN.');
+        return;
+      }
+      const bicCheck = validateSwiftBic(swiftBic);
+      if (!bicCheck.valid) {
+        setErrorMsg(bicCheck.reason || 'Valid 8- or 11-character SWIFT / BIC code is required.');
+        return;
+      }
+    }
+
+    if (payoutRail === 'local_eft_visa') {
+      const cleanedAcct = localAccountNumber.replace(/[\s-]+/g, '').toUpperCase();
+      if (!/^[A-Z0-9]{6,24}$/.test(cleanedAcct)) {
+        setErrorMsg('Local bank account number must be 6 to 24 alphanumeric characters.');
+        return;
+      }
+      if (swiftBic.trim()) {
+        const bicCheck = validateSwiftBic(swiftBic);
+        if (!bicCheck.valid) {
+          setErrorMsg(bicCheck.reason || 'Invalid SWIFT / BIC format.');
+          return;
+        }
+      }
+    }
+
+    if (payoutRail === 'visa_direct_card' || visaCardNumber.trim()) {
+      const cardCheck = validateCreditCard(visaCardNumber);
+      if (!cardCheck.cardType.isVisa) {
+        setErrorMsg(
+          cardCheck.cardType.brand === 'Unknown'
+            ? 'Visa Direct requires a Visa card number starting with 4.'
+            : `Detected ${cardCheck.cardType.brand} (${cardCheck.cardType.code}). Only Visa cards (starting with 4) are eligible for Visa Direct payouts.`
+        );
+        return;
+      }
+      if (!cardCheck.valid) {
+        setErrorMsg(cardCheck.reason || 'Card Luhn validation failed.');
+        return;
+      }
     }
 
     setSubmitting(true);
@@ -153,6 +216,7 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
         iban: payoutRail === 'bank_iban_visa' ? iban : undefined,
         swiftBic: payoutRail !== 'visa_direct_card' ? swiftBic : undefined,
         visaCardNumber: visaCardNumber.trim() ? visaCardNumber : undefined,
+        visaCardExpiry: visaCardExpiry.trim() ? visaCardExpiry.trim() : undefined,
         acceptedCategories,
       });
 
@@ -162,6 +226,8 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
       setRoutingCode('');
       setIban('');
       setVisaCardNumber('');
+      setVisaCardExpiry('');
+      setPavResult(null);
       setShowForm(false);
       onNotify?.(
         `Connected ${account.bankName} (•••• ${account.accountLast4}) with Visa payment acceptance.`,
@@ -225,17 +291,32 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setErrorMsg(null);
-            setShowForm((prev) => !prev);
-          }}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0F2D25] hover:bg-[#173f34] text-white text-xs font-semibold transition-colors shrink-0"
-        >
-          <PlusIcon className="w-4 h-4" />
-          <span>{showForm ? 'Close Form' : 'Connect Bank / Visa'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowVisaDirectOps((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors ${
+              showVisaDirectOps
+                ? 'bg-[#1434CB] text-white border-[#1434CB]'
+                : 'border-[#1434CB]/40 text-[#1434CB] dark:border-blue-400/50 dark:text-blue-300 hover:bg-[#1434CB]/10'
+            }`}
+          >
+            <ArrowsRightLeftIcon className="w-4 h-4" />
+            <span>{showVisaDirectOps ? 'Hide Visa Direct Tools' : 'Visa Direct & Wallet Tools'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setErrorMsg(null);
+              setShowForm((prev) => !prev);
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0F2D25] hover:bg-[#173f34] text-white text-xs font-semibold whitespace-nowrap transition-colors"
+          >
+            <PlusIcon className="w-4 h-4" />
+            <span>{showForm ? 'Close Form' : 'Connect Bank / Visa'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Visa Capabilities Strip */}
@@ -247,11 +328,15 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium">
             <ShieldCheckIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-            Visa Direct Push-to-Card
+            Visa Direct Account &amp; Wallet
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium">
             <GlobeAltIcon className="w-4 h-4 text-[#C9A35D]" />
-            Cross-Border IBAN &amp; SWIFT
+            Cross-Border IBAN &amp; FX Quotes
+          </span>
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <ShieldCheckIcon className="w-4 h-4 text-[#1434CB] dark:text-blue-400" />
+            Visa PAV v1 Card Validation
           </span>
         </div>
         <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
@@ -505,6 +590,19 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
                       placeholder="e.g. FIRNZAJJ"
                       className="w-full px-3 py-2 text-xs font-mono uppercase rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
                     />
+                    {swiftValidation && (
+                      <p
+                        className={`mt-1 text-[11px] font-medium ${
+                          swiftValidation.valid
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {swiftValidation.valid
+                          ? `ISO 9362 SWIFT/BIC valid (${swiftValidation.cleaned})`
+                          : swiftValidation.reason}
+                      </p>
+                    )}
                   </div>
                 </>
               )}
@@ -523,6 +621,19 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
                       placeholder="e.g. GB29 NWBK 6016 1331 9268 19"
                       className="w-full px-3 py-2 text-xs font-mono uppercase rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
                     />
+                    {ibanValidation && (
+                      <p
+                        className={`mt-1 text-[11px] font-medium ${
+                          ibanValidation.valid
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {ibanValidation.valid
+                          ? `IBAN valid (${ibanValidation.countryCode}) · MOD-97 checksum passed · ${ibanValidation.formatted}`
+                          : ibanValidation.reason}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
@@ -536,6 +647,19 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
                       placeholder="e.g. NWBKGB2L"
                       className="w-full px-3 py-2 text-xs font-mono uppercase rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
                     />
+                    {swiftValidation && (
+                      <p
+                        className={`mt-1 text-[11px] font-medium ${
+                          swiftValidation.valid
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {swiftValidation.valid
+                          ? `ISO 9362 SWIFT/BIC valid (${swiftValidation.cleaned})`
+                          : swiftValidation.reason}
+                      </p>
+                    )}
                   </div>
                 </>
               )}
@@ -546,14 +670,91 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
                     ? 'Visa Card Number for Visa Direct Payouts (starts with 4)'
                     : 'Linked Visa Debit / Business Card (Optional — enables instant Visa Direct failover)'}
                 </label>
-                <input
-                  type="text"
-                  required={payoutRail === 'visa_direct_card'}
-                  value={visaCardNumber}
-                  onChange={(e) => setVisaCardNumber(e.target.value)}
-                  placeholder="4xxx xxxx xxxx xxxx (validated via Luhn, stored masked to last 4)"
-                  className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
-                />
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                  <input
+                    type="text"
+                    required={payoutRail === 'visa_direct_card'}
+                    value={visaCardNumber}
+                    onChange={(e) => {
+                      setVisaCardNumber(e.target.value);
+                      setPavResult(null);
+                    }}
+                    placeholder="4xxx xxxx xxxx xxxx (validated via Visa PAV & Luhn)"
+                    className="sm:col-span-6 w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                  />
+                  <input
+                    type="text"
+                    value={visaCardExpiry}
+                    onChange={(e) => {
+                      setVisaCardExpiry(e.target.value);
+                      setPavResult(null);
+                    }}
+                    placeholder="Expiry MM/YY (optional)"
+                    className="sm:col-span-3 w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={pavChecking || !visaCardNumber.trim()}
+                    onClick={async () => {
+                      setErrorMsg(null);
+                      setPavChecking(true);
+                      try {
+                        const res = await validateVisaCardPav({
+                          cardNumber: visaCardNumber,
+                          cardExpiry: visaCardExpiry.trim() || undefined,
+                          country,
+                          requireVisaBrand: true,
+                        });
+                        setPavResult(res);
+                        onNotify?.(res.message, 'success');
+                      } catch (err: any) {
+                        setPavResult(null);
+                        const msg = err?.message || 'Visa PAV validation failed.';
+                        setErrorMsg(msg);
+                        onNotify?.(msg, 'error');
+                      } finally {
+                        setPavChecking(false);
+                      }
+                    }}
+                    className="sm:col-span-3 px-3 py-2 rounded-lg border border-[#1434CB] text-[#1434CB] dark:border-blue-400 dark:text-blue-300 hover:bg-[#1434CB]/10 disabled:opacity-50 text-xs font-semibold whitespace-nowrap transition-colors"
+                  >
+                    {pavChecking ? 'Checking PAV...' : 'Verify via Visa PAV'}
+                  </button>
+                </div>
+                {cardTypeInfo && cardValidation && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+                    <span
+                      className={`px-2 py-0.5 rounded font-semibold ${
+                        cardTypeInfo.isVisa
+                          ? 'bg-[#1434CB]/10 text-[#1434CB] dark:bg-blue-950/60 dark:text-blue-300'
+                          : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                      }`}
+                    >
+                      Card Type: {cardTypeInfo.brand} ({cardTypeInfo.code})
+                    </span>
+                    <span
+                      className={`font-medium ${
+                        cardValidation.valid && cardTypeInfo.isVisa
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {!cardTypeInfo.isVisa
+                        ? 'Visa Direct requires a Visa card (BIN starting with 4).'
+                        : cardValidation.valid
+                        ? `Luhn Checksum Passed · ${cardTypeInfo.issuerHint} · Masked •••• ${cardValidation.last4}`
+                        : cardValidation.reason}
+                    </span>
+                  </div>
+                )}
+                {pavResult && (
+                  <div className="mt-2 px-3 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 text-[11px] text-emerald-800 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium">{pavResult.message}</span>
+                    <span className="font-mono text-[10px] font-bold uppercase">
+                      {pavResult.mode === 'visa-pav-sandbox' ? 'VISA PAV LIVE' : 'PAV PRECHECK'} · {pavResult.verificationRef}
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -593,6 +794,10 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
               </button>
             </div>
           </form>
+        )}
+
+        {showVisaDirectOps && (
+          <VisaDirectOperationsPanel capabilities={capabilities} onNotify={onNotify} />
         )}
       </div>
     </div>

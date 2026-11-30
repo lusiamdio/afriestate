@@ -8,7 +8,8 @@ import type {
   PropertyAlert,
   UserDocument,
 } from '../../types';
-import { ListingType } from '../../types';
+import { ListingType, Currency } from '../../types';
+import { CURRENCY_SYMBOLS } from '../../constants';
 import {
   BookmarkIcon,
   CalendarIcon,
@@ -20,25 +21,41 @@ import {
   ArrowUpTrayIcon,
   HeartIcon,
 } from '../icons/ActionIcons';
-import { DashboardIcon } from '../icons/AgentDashboardIcons';
+import { DashboardIcon, MoonIcon, SunIcon } from '../icons/AgentDashboardIcons';
 import { SearchIcon } from '../icons/SearchIcons';
 import { Bars3Icon, XMarkIcon } from '../icons/InvestorDashboardIcons';
 import {
+  ArrowDownTrayIcon,
   ArrowRightIcon,
+  ArrowRightOnRectangleIcon,
   CalculatorIcon,
+  CheckCircleIcon,
+  Cog6ToothIcon,
+  KeyIcon,
   MapPinIcon,
   RocketLaunchIcon,
   ScaleIcon,
   ShieldCheckIcon,
+  UserCircleIcon,
 } from '@heroicons/react/24/outline';
+import { supabase } from '../../lib/supabase';
+import { validateEmailDetailed, validatePhoneDetailed } from '../../lib/security';
 import {
   getPropertyAlerts,
   addPropertyAlert,
   deletePropertyAlert,
   getUserDocuments,
   addUserDocument,
+  updateUserDocumentSignature,
   deleteUserDocument,
 } from '../../lib/data';
+import {
+  buildSignedPdfCertificateBlob,
+  compareFileHash,
+  compareHashStrings,
+  signVaultDocument,
+  verifyVaultDocumentSignature,
+} from '../../lib/documentCrypto';
 import { useCurrency } from '../../contexts/CurrencyContext';
 import { useToast } from '../../contexts/ToastContext';
 import { usePlatformState, type PlatformVerticalTarget } from '../../contexts/PlatformStateContext';
@@ -53,6 +70,7 @@ export type SeekerView =
   | 'messages'
   | 'alerts'
   | 'calculators'
+  | 'workbench'
   | 'documents'
   | 'payments'
   | 'security';
@@ -79,6 +97,10 @@ interface UserDashboardProps {
   onListPropertyClick?: () => void;
   onSendMessage?: (property: Property, text: string) => Promise<void> | void;
   onNavigatePlatformPage?: (target: PlatformVerticalTarget) => void;
+  onLogout?: () => void;
+  onUpdateUser?: (patch: Partial<User>) => Promise<{ user: User; syncedToSupabase: boolean } | void> | void;
+  theme?: 'light' | 'dark';
+  onThemeToggle?: () => void;
 }
 
 const viewMeta: Record<SeekerView, { label: string; group: string }> = {
@@ -89,9 +111,10 @@ const viewMeta: Record<SeekerView, { label: string; group: string }> = {
   messages: { label: 'Agent Conversations', group: 'Search & Comms' },
   alerts: { label: 'Property Alerts', group: 'Search & Comms' },
   calculators: { label: 'Financial & Utility Tools', group: 'Readiness' },
+  workbench: { label: 'Ownership & Utilities Workbench', group: 'Readiness' },
   documents: { label: 'Document & KYC Vault', group: 'Readiness' },
   payments: { label: 'Payments & Pre-Approval', group: 'Readiness' },
-  security: { label: 'Account Security', group: 'Readiness' },
+  security: { label: 'Account & Settings', group: 'Readiness' },
 };
 
 const formatSearchFilters = (filters: SearchFilters) => {
@@ -127,12 +150,16 @@ const UserDashboard: React.FC<UserDashboardProps> = (props) => {
     onListPropertyClick,
     onSendMessage,
     onNavigatePlatformPage,
+    onLogout,
+    onUpdateUser,
+    theme,
+    onThemeToggle,
   } = props;
   const { unifiedBookings, sharedJourney } = usePlatformState();
 
   const [activeView, setActiveView] = useState<SeekerView>('overview');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-  const { formatCurrency } = useCurrency();
+  const { currency, setCurrency, formatCurrency } = useCurrency();
   const { addToast } = useToast();
 
   const groupedMessages = useMemo(() => {
@@ -159,9 +186,10 @@ const UserDashboard: React.FC<UserDashboardProps> = (props) => {
 
   const readinessItems: { id: SeekerView; label: string; icon: React.ElementType }[] = [
     { id: 'calculators', label: 'Decision & Cost Tools', icon: CalculatorIcon },
+    { id: 'workbench', label: 'Ownership Workbench', icon: ScaleIcon },
     { id: 'documents', label: 'Document Vault', icon: DocumentDuplicateIcon },
     { id: 'payments', label: 'Payments & Escrow', icon: BanknotesIcon },
-    { id: 'security', label: 'Account Security', icon: ShieldCheckIcon },
+    { id: 'security', label: 'Account & Settings', icon: Cog6ToothIcon },
   ];
 
   const currentMeta = viewMeta[activeView];
@@ -274,12 +302,30 @@ const UserDashboard: React.FC<UserDashboardProps> = (props) => {
         return <PropertyAlertsView user={user} addToast={addToast} />;
       case 'calculators':
         return <SeekerCalculatorsView />;
+      case 'workbench':
+        return <OwnershipWorkbenchView />;
       case 'documents':
         return <DocumentVaultView user={user} addToast={addToast} />;
       case 'payments':
         return <PaymentsView user={user} addToast={addToast} unifiedBookings={unifiedBookings} onNavigatePlatformPage={onNavigatePlatformPage} />;
       case 'security':
-        return <SeekerSecurityView />;
+        return (
+          <AccountAndSettingsView
+            user={user}
+            currency={currency}
+            setCurrency={setCurrency}
+            formatCurrency={formatCurrency}
+            theme={theme}
+            onThemeToggle={onThemeToggle}
+            onUpdateUser={onUpdateUser}
+            onLogout={onLogout}
+            savedSearches={savedSearches}
+            tourRequests={tourRequests}
+            savedPropertiesCount={savedProperties.length}
+            unifiedBookingsCount={unifiedBookings.length}
+            addToast={addToast}
+          />
+        );
       default:
         return null;
     }
@@ -359,6 +405,16 @@ const UserDashboard: React.FC<UserDashboardProps> = (props) => {
                 className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold bg-white/10 text-white hover:bg-white/15 transition-colors"
               >
                 <span>Host Stay / Service</span>
+              </button>
+            )}
+            {onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold bg-rose-500/15 text-rose-200 hover:bg-rose-500/25 transition-colors"
+              >
+                <ArrowRightOnRectangleIcon className="w-4 h-4" />
+                <span>Log Out</span>
               </button>
             )}
           </div>
@@ -1208,6 +1264,15 @@ const DocumentVaultView: React.FC<{
   addToast: (msg: string, type?: 'success' | 'info' | 'error') => void;
 }> = ({ user, addToast }) => {
   const [docs, setDocs] = useState<UserDocument[]>([]);
+  const [busyDocId, setBusyDocId] = useState<string | null>(null);
+  const [activeToolDocId, setActiveToolDocId] = useState<string | null>(null);
+  const [expectedHashInput, setExpectedHashInput] = useState<string>('');
+  const [hashCompareResult, setHashCompareResult] = useState<
+    Record<string, { match: boolean; message: string; actualHash?: string }>
+  >({});
+  const [verifyResult, setVerifyResult] = useState<
+    Record<string, { valid: boolean; message: string }>
+  >({});
 
   useEffect(() => {
     const fetchDocs = async () => {
@@ -1222,8 +1287,144 @@ const DocumentVaultView: React.FC<{
       const file = e.target.files[0];
       const newDoc = await addUserDocument(user.username, file);
       setDocs((prev) => [newDoc, ...prev]);
-      addToast(`Uploaded "${file.name}" to your private vault.`, 'success');
+      addToast(
+        newDoc.sha256Hash
+          ? `Uploaded "${file.name}" · SHA-256 fingerprint computed (${newDoc.sha256Hash.slice(0, 12)}...).`
+          : `Uploaded "${file.name}" to your private vault.`,
+        'success'
+      );
+      e.target.value = '';
     }
+  };
+
+  const handleSignDocument = async (doc: UserDocument) => {
+    setBusyDocId(doc.id);
+    try {
+      const sigMeta = await signVaultDocument({
+        username: user.username,
+        signerDisplayName: user.fullName || user.username,
+        docName: doc.name,
+        existingSha256Hash: doc.sha256Hash,
+        existingFileSize: doc.fileSize,
+      });
+      await updateUserDocumentSignature(user.username, doc.id, sigMeta);
+      setDocs((prev) =>
+        prev.map((d) => (d.id === doc.id ? { ...d, ...sigMeta } : d))
+      );
+      setVerifyResult((prev) => ({
+        ...prev,
+        [doc.id]: {
+          valid: true,
+          message: `Signed with ECDSA P-256 (${sigMeta.signatureRef}) and anchored to SHA-256 digest.`,
+        },
+      }));
+      addToast(`Signed "${doc.name}" (${sigMeta.signatureRef}).`, 'success');
+    } catch {
+      addToast('Could not generate cryptographic document signature.', 'error');
+    } finally {
+      setBusyDocId(null);
+    }
+  };
+
+  const handleDownloadSignedPdf = (doc: UserDocument) => {
+    if (!doc.signatureHex || !doc.sha256Hash || !doc.signedAt || !doc.signedBy) return;
+    const blob = buildSignedPdfCertificateBlob({
+      docName: doc.name,
+      sha256Hash: doc.sha256Hash,
+      signatureHex: doc.signatureHex,
+      signedBy: doc.signedBy,
+      signedAt: doc.signedAt,
+      signatureRef: doc.signatureRef || 'AE-SIG-CERT',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${doc.name.replace(/\.[^.]+$/, '')}-signed-certificate.pdf`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    addToast(`Downloaded signed PDF certificate for "${doc.name}".`, 'info');
+  };
+
+  const handleVerifySignature = async (doc: UserDocument, againstFile?: File) => {
+    setBusyDocId(doc.id);
+    try {
+      const check = await verifyVaultDocumentSignature({
+        docName: doc.name,
+        sha256Hash: doc.sha256Hash,
+        signatureHex: doc.signatureHex,
+        publicKeyJwk: doc.publicKeyJwk,
+        signedBy: doc.signedBy,
+        signedAt: doc.signedAt,
+        verifyAgainstFile: againstFile,
+      });
+      setVerifyResult((prev) => ({
+        ...prev,
+        [doc.id]: { valid: check.valid, message: check.reason },
+      }));
+      addToast(check.reason, check.valid ? 'success' : 'error');
+    } finally {
+      setBusyDocId(null);
+    }
+  };
+
+  const handleCompareChecksum = (doc: UserDocument) => {
+    if (!doc.sha256Hash) {
+      setHashCompareResult((prev) => ({
+        ...prev,
+        [doc.id]: {
+          match: false,
+          message: 'No baseline SHA-256 hash stored for this legacy file. Re-upload to compute hash.',
+        },
+      }));
+      return;
+    }
+    const cmp = compareHashStrings(doc.sha256Hash, expectedHashInput);
+    if (!cmp.validFormat) {
+      setHashCompareResult((prev) => ({
+        ...prev,
+        [doc.id]: {
+          match: false,
+          message: 'Enter a valid 64-character SHA-256 hexadecimal checksum to compare.',
+        },
+      }));
+      return;
+    }
+    setHashCompareResult((prev) => ({
+      ...prev,
+      [doc.id]: {
+        match: cmp.match,
+        actualHash: cmp.actual,
+        message: cmp.match
+          ? 'Hashes match exactly (64-hex SHA-256). Document is unmodified.'
+          : 'Hash mismatch detected. Provided checksum does not match this vault document.',
+      },
+    }));
+  };
+
+  const handleCompareFile = async (doc: UserDocument, file: File) => {
+    if (!doc.sha256Hash) {
+      setHashCompareResult((prev) => ({
+        ...prev,
+        [doc.id]: {
+          match: false,
+          message: 'No baseline SHA-256 hash stored for this document.',
+        },
+      }));
+      return;
+    }
+    const cmp = await compareFileHash(doc.sha256Hash, file);
+    setHashCompareResult((prev) => ({
+      ...prev,
+      [doc.id]: {
+        match: cmp.match,
+        actualHash: cmp.actual,
+        message: cmp.match
+          ? `File "${cmp.fileName}" SHA-256 matches vault record identically (zero tampering).`
+          : `Mismatch: "${cmp.fileName}" SHA-256 (${cmp.actual.slice(0, 12)}...) differs from vault record.`,
+      },
+    }));
   };
 
   const handleDeleteDoc = async (id: string) => {
@@ -1238,13 +1439,13 @@ const DocumentVaultView: React.FC<{
           Document &amp; KYC Vault
         </h2>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Securely organize ID documents, proof of funds, and pre-approval letters.
+          Securely organize ID documents, lease agreements, and proof of funds with native SHA-256 hashing, PDF signing, and signature verification.
         </p>
       </div>
 
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
-          Store supporting files privately for one-click rental applications or offer submissions.
+          Every uploaded file is fingerprinted with SHA-256 inside your vault for lease signing, signature verification, and tamper checks.
         </p>
         <label
           htmlFor="doc-upload"
@@ -1258,40 +1459,184 @@ const DocumentVaultView: React.FC<{
 
       {docs.length > 0 ? (
         <div className="space-y-3">
-          {docs.map((doc) => (
-            <div
-              key={doc.id}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl flex items-center justify-between gap-4"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <DocumentDuplicateIcon className="w-5 h-5 text-slate-400 shrink-0" />
-                <p className="font-semibold text-sm text-slate-800 dark:text-slate-200 truncate">
-                  {doc.name}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleDeleteDoc(doc.id)}
-                className="text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 p-2 rounded-lg shrink-0"
+          {docs.map((doc) => {
+            const isExpanded = activeToolDocId === doc.id;
+            const vStatus = verifyResult[doc.id];
+            const hStatus = hashCompareResult[doc.id];
+            return (
+              <div
+                key={doc.id}
+                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl space-y-3"
               >
-                <TrashIcon className="w-4 h-4" />
-              </button>
-            </div>
-          ))}
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <DocumentDuplicateIcon className="w-5 h-5 text-slate-400 shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="font-semibold text-sm text-slate-800 dark:text-slate-200 truncate">
+                          {doc.name}
+                        </p>
+                        {doc.signatureRef ? (
+                          <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/60">
+                            Signed · {doc.signatureRef}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                            Unsigned
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 break-all">
+                        {doc.sha256Hash
+                          ? `SHA-256: ${doc.sha256Hash}`
+                          : 'SHA-256: computed on sign or re-upload'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!doc.signatureHex ? (
+                      <button
+                        type="button"
+                        disabled={busyDocId === doc.id}
+                        onClick={() => handleSignDocument(doc)}
+                        className="px-3 py-1.5 rounded-lg bg-[#0F2D25] hover:bg-[#173f34] text-white text-xs font-semibold transition-colors disabled:opacity-60"
+                      >
+                        {busyDocId === doc.id ? 'Signing...' : 'Sign PDF / Doc'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadSignedPdf(doc)}
+                        className="px-3 py-1.5 rounded-lg bg-[#0F2D25] hover:bg-[#173f34] text-white text-xs font-semibold transition-colors"
+                      >
+                        Signed PDF
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={busyDocId === doc.id}
+                      onClick={() => handleVerifySignature(doc)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                    >
+                      Verify Signature
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveToolDocId(isExpanded ? null : doc.id);
+                        setExpectedHashInput('');
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                    >
+                      {isExpanded ? 'Hide Integrity' : 'Hash Compare'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteDoc(doc.id)}
+                      className="text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 p-2 rounded-lg shrink-0"
+                      aria-label={`Delete ${doc.name}`}
+                    >
+                      <TrashIcon className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {vStatus && (
+                  <p
+                    className={`text-xs font-medium px-3 py-2 rounded-lg ${
+                      vStatus.valid
+                        ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                        : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'
+                    }`}
+                  >
+                    {vStatus.message}
+                  </p>
+                )}
+
+                {isExpanded && (
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="space-y-2">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          Compare Against Expected SHA-256 Checksum
+                        </p>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={expectedHashInput}
+                            onChange={(e) => setExpectedHashInput(e.target.value)}
+                            placeholder="Paste 64-character SHA-256 hash"
+                            className="flex-1 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleCompareChecksum(doc)}
+                            className="px-3 py-2 rounded-lg bg-slate-900 dark:bg-[#C9A35D] text-white dark:text-slate-950 text-xs font-semibold whitespace-nowrap"
+                          >
+                            Compare
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          Verify &amp; Compare Physical File Copy
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors">
+                            Select File for Hash Compare
+                            <input
+                              type="file"
+                              className="hidden"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) {
+                                  handleCompareFile(doc, file);
+                                  if (doc.signatureHex) {
+                                    handleVerifySignature(doc, file);
+                                  }
+                                }
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                          {doc.signedBy && doc.signedAt && (
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              Signer: {doc.signedBy} · {new Date(doc.signedAt).toLocaleDateString()}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {hStatus && (
+                      <p
+                        className={`text-xs font-medium px-3 py-2 rounded-lg ${
+                          hStatus.match
+                            ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                            : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'
+                        }`}
+                      >
+                        {hStatus.message}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       ) : (
         <EmptyState
           icon={DocumentDuplicateIcon}
           title="Document Vault is Empty"
-          message="Upload proof of income, ID verification, or bank pre-approval documents when ready."
+          message="Upload proof of income, ID verification, lease PDFs, or bank pre-approval documents when ready."
         />
       )}
-
-      <WidgetTabGroup
-        title="Lease Signing, Digital Signature & Integrity Desk"
-        subtitle="Sign lease agreements or offers to purchase, verify agent signatures, and confirm unmodified document hashes."
-        toolIds={['sign-pdf', 'signature', 'hash-compare']}
-      />
     </div>
   );
 };
@@ -1321,24 +1666,891 @@ const SeekerCalculatorsView: React.FC = () => (
   </div>
 );
 
-const SeekerSecurityView: React.FC = () => (
+const OwnershipWorkbenchView: React.FC = () => (
   <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-[1400px] mx-auto">
     <div>
       <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white tracking-tight">
-        Account Credential &amp; Breach Security
+        Ownership &amp; Utilities Workbench
       </h2>
       <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-        Audit password resilience and check if your personal email has appeared in any known external data breaches.
+        Full financial modelling, shortlist scoring, insurance estimation, shared lease splitting, and utility forecasting in one place.
       </p>
     </div>
 
     <WidgetTabGroup
-      title="Seeker Security Check Workbench"
-      subtitle="Test new passwords locally and verify breach exposure before storing identity or KYC files."
-      toolIds={['password-strength', 'breach-checker']}
+      title="Interactive Financial, Ownership & Utilities Workbench"
+      subtitle="Run mortgage amortisation, rent-vs-buy breakevens, home insurance quotes, shared lease splits, and household energy or water projections directly inside AfriEstate."
+      toolIds={[
+        'mortgage',
+        'rent-vs-buy',
+        'property-decider',
+        'property-comparison',
+        'home-insurance',
+        'rent-splitter',
+        'energy-cost',
+        'water-usage',
+      ]}
     />
   </div>
 );
+
+const SETTINGS_COUNTRIES = [
+  'South Africa',
+  'Kenya',
+  'Nigeria',
+  'Ghana',
+  'Morocco',
+  'Egypt',
+  'Mauritius',
+  'Rwanda',
+  'Botswana',
+  'Namibia',
+  'Tanzania',
+  'United Kingdom',
+  'United States',
+  'Other',
+];
+
+interface SeekerAccountPrefs {
+  alertCadence: 'instant' | 'daily' | 'weekly';
+  tourReminders: boolean;
+  messageNotifications: boolean;
+  marketInsights: boolean;
+}
+
+const DEFAULT_ACCOUNT_PREFS: SeekerAccountPrefs = {
+  alertCadence: 'instant',
+  tourReminders: true,
+  messageNotifications: true,
+  marketInsights: false,
+};
+
+const prefsStorageKey = (username: string) =>
+  `afriestate_seeker_settings_${username.toLowerCase().trim() || 'default'}`;
+
+const readAccountPrefs = (username: string): SeekerAccountPrefs => {
+  try {
+    const raw = localStorage.getItem(prefsStorageKey(username));
+    if (!raw) return DEFAULT_ACCOUNT_PREFS;
+    return { ...DEFAULT_ACCOUNT_PREFS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_ACCOUNT_PREFS;
+  }
+};
+
+const resizeAvatarToDataUrl = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image file.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Unsupported image format.'));
+      img.onload = () => {
+        const maxDim = 256;
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result || ''));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', 0.85));
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+
+const AccountAndSettingsView: React.FC<{
+  user: User;
+  currency: Currency;
+  setCurrency: (c: Currency) => void;
+  formatCurrency: (val: number) => string;
+  theme?: 'light' | 'dark';
+  onThemeToggle?: () => void;
+  onUpdateUser?: (patch: Partial<User>) => Promise<{ user: User; syncedToSupabase: boolean } | void> | void;
+  onLogout?: () => void;
+  savedSearches: SearchFilters[];
+  tourRequests: TourRequest[];
+  savedPropertiesCount: number;
+  unifiedBookingsCount: number;
+  addToast: (msg: string, type?: 'success' | 'info' | 'error') => void;
+}> = ({
+  user,
+  currency,
+  setCurrency,
+  formatCurrency,
+  theme = 'light',
+  onThemeToggle,
+  onUpdateUser,
+  onLogout,
+  savedSearches,
+  tourRequests,
+  savedPropertiesCount,
+  unifiedBookingsCount,
+  addToast,
+}) => {
+  const [fullName, setFullName] = useState(user.fullName || '');
+  const [emailInput, setEmailInput] = useState(user.email || '');
+  const [phone, setPhone] = useState(user.phone || '');
+  const [country, setCountry] = useState(user.country || 'South Africa');
+  const [locationPreference, setLocationPreference] = useState(user.locationPreference || '');
+  const [budgetMin, setBudgetMin] = useState(user.budgetMin ? String(user.budgetMin) : '');
+  const [budgetMax, setBudgetMax] = useState(user.budgetMax ? String(user.budgetMax) : '');
+  const [profilePicture, setProfilePicture] = useState(user.profilePicture || '');
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  const [prefs, setPrefs] = useState<SeekerAccountPrefs>(() => readAccountPrefs(user.username));
+  const [twoFactorEnabled, setTwoFactorEnabled] = useState(Boolean(user.has2FAEnabled));
+
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [updatingPassword, setUpdatingPassword] = useState(false);
+  const [showAuditTools, setShowAuditTools] = useState(false);
+
+  useEffect(() => {
+    setFullName(user.fullName || '');
+    setEmailInput(user.email || '');
+    setPhone(user.phone || '');
+    setCountry(user.country || 'South Africa');
+    setLocationPreference(user.locationPreference || '');
+    setBudgetMin(user.budgetMin ? String(user.budgetMin) : '');
+    setBudgetMax(user.budgetMax ? String(user.budgetMax) : '');
+    setProfilePicture(user.profilePicture || '');
+    setTwoFactorEnabled(Boolean(user.has2FAEnabled));
+    setPrefs(readAccountPrefs(user.username));
+  }, [user]);
+
+  const phoneValidation = phone.trim() ? validatePhoneDetailed(phone) : null;
+  const emailValidation = emailInput.trim() ? validateEmailDetailed(emailInput) : null;
+
+  const passwordChecks = {
+    length: newPassword.length >= 8,
+    uppercase: /[A-Z]/.test(newPassword),
+    lowercase: /[a-z]/.test(newPassword),
+    number: /[0-9]/.test(newPassword),
+    special: /[!@#$%^&*]/.test(newPassword),
+  };
+  const passwordStrong = Object.values(passwordChecks).every(Boolean);
+
+  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      addToast('Please select a JPG, PNG, or WebP image.', 'error');
+      return;
+    }
+    try {
+      const dataUrl = await resizeAvatarToDataUrl(file);
+      setProfilePicture(dataUrl);
+      if (onUpdateUser) {
+        await onUpdateUser({ profilePicture: dataUrl });
+        addToast('Profile photo updated.', 'success');
+      }
+    } catch (err: any) {
+      addToast(err?.message || 'Unable to process profile photo.', 'error');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    setProfilePicture('');
+    if (onUpdateUser) {
+      await onUpdateUser({ profilePicture: '' });
+      addToast('Profile photo removed.', 'info');
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedName = fullName.trim();
+    if (cleanedName.length < 2) {
+      addToast('Full name must be at least 2 characters.', 'error');
+      return;
+    }
+    if (phone.trim()) {
+      const pCheck = validatePhoneDetailed(phone);
+      if (!pCheck.valid) {
+        addToast(pCheck.reason || 'Please enter a valid phone number.', 'error');
+        return;
+      }
+    }
+    const minVal = budgetMin.trim() ? Number(budgetMin) : undefined;
+    const maxVal = budgetMax.trim() ? Number(budgetMax) : undefined;
+    if (minVal !== undefined && (!Number.isFinite(minVal) || minVal < 0)) {
+      addToast('Minimum budget must be a valid positive number.', 'error');
+      return;
+    }
+    if (maxVal !== undefined && (!Number.isFinite(maxVal) || maxVal < 0)) {
+      addToast('Maximum budget must be a valid positive number.', 'error');
+      return;
+    }
+    if (minVal !== undefined && maxVal !== undefined && minVal > maxVal) {
+      addToast('Minimum budget cannot exceed maximum budget.', 'error');
+      return;
+    }
+
+    setSavingProfile(true);
+    try {
+      if (emailInput.trim().toLowerCase() !== (user.email || '').trim().toLowerCase()) {
+        const eCheck = validateEmailDetailed(emailInput);
+        if (!eCheck.valid) {
+          addToast(eCheck.reason || 'Please enter a valid email address.', 'error');
+          setSavingProfile(false);
+          return;
+        }
+        const { error: emailErr } = await supabase.auth.updateUser({ email: eCheck.normalized });
+        if (emailErr) {
+          addToast(emailErr.message || 'Unable to request email change.', 'error');
+        } else {
+          addToast(`Confirmation link sent to ${eCheck.normalized} to verify your new email.`, 'info');
+        }
+      }
+
+      if (onUpdateUser) {
+        const res = await onUpdateUser({
+          fullName: cleanedName,
+          phone: phoneValidation?.valid ? phoneValidation.normalized : phone.trim() || undefined,
+          country,
+          locationPreference: locationPreference.trim() || undefined,
+          budgetMin: minVal,
+          budgetMax: maxVal,
+          profilePicture: profilePicture || undefined,
+        });
+        addToast(
+          res && res.syncedToSupabase
+            ? 'Profile changes saved to your account.'
+            : 'Profile changes saved locally for your session.',
+          'success'
+        );
+      }
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleResetProfileForm = () => {
+    setFullName(user.fullName || '');
+    setEmailInput(user.email || '');
+    setPhone(user.phone || '');
+    setCountry(user.country || 'South Africa');
+    setLocationPreference(user.locationPreference || '');
+    setBudgetMin(user.budgetMin ? String(user.budgetMin) : '');
+    setBudgetMax(user.budgetMax ? String(user.budgetMax) : '');
+    setProfilePicture(user.profilePicture || '');
+    addToast('Reverted unsaved profile edits.', 'info');
+  };
+
+  const updatePref = (patch: Partial<SeekerAccountPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem(prefsStorageKey(user.username), JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+    addToast('Notification preference updated.', 'success');
+  };
+
+  const handleToggle2FA = async () => {
+    const nextVal = !twoFactorEnabled;
+    setTwoFactorEnabled(nextVal);
+    if (onUpdateUser) {
+      await onUpdateUser({ has2FAEnabled: nextVal });
+    }
+    addToast(
+      nextVal
+        ? 'Two-factor session verification preference enabled.'
+        : 'Two-factor session verification preference disabled.',
+      'info'
+    );
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passwordStrong) {
+      addToast('New password must include 8+ chars, uppercase, lowercase, number, and symbol.', 'error');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      addToast('Password confirmation does not match.', 'error');
+      return;
+    }
+    setUpdatingPassword(true);
+    try {
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) {
+        addToast(error.message || 'Could not update password.', 'error');
+        return;
+      }
+      setNewPassword('');
+      setConfirmPassword('');
+      addToast('Account password updated successfully.', 'success');
+    } catch {
+      addToast('Unable to update password right now. Ensure you are signed in.', 'error');
+    } finally {
+      setUpdatingPassword(false);
+    }
+  };
+
+  const handleExportAccountSnapshot = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      account: {
+        username: user.username,
+        fullName,
+        email: user.email,
+        role: user.role,
+        phone: phone || null,
+        country,
+        locationPreference: locationPreference || null,
+        budgetRange: {
+          min: budgetMin ? Number(budgetMin) : null,
+          max: budgetMax ? Number(budgetMax) : null,
+          currency,
+        },
+        kycStatus: user.kycStatus || (user.isVerified ? 'Approved' : 'Pending'),
+        has2FAEnabled: twoFactorEnabled,
+      },
+      preferences: {
+        currency,
+        theme,
+        notifications: prefs,
+      },
+      activitySummary: {
+        savedPropertiesCount,
+        savedSearchesCount: savedSearches.length,
+        scheduledToursCount: tourRequests.length,
+        platformBookingsCount: unifiedBookingsCount,
+      },
+      savedSearches,
+      tourRequests,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `afriestate-account-${user.username.replace(/[^a-zA-Z0-9._-]/g, '_')}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    addToast('Account & settings snapshot exported.', 'success');
+  };
+
+  return (
+    <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-[1400px] mx-auto">
+      {/* Page Header with Quick Logout */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white tracking-tight">
+            Account &amp; Settings
+          </h2>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Manage your profile details, search budget, workspace preferences, password security, and active session.
+          </p>
+        </div>
+
+        {onLogout && (
+          <button
+            type="button"
+            onClick={onLogout}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+          >
+            <ArrowRightOnRectangleIcon className="w-4 h-4" />
+            <span>Log Out</span>
+          </button>
+        )}
+      </div>
+
+      {/* Section 1: Profile Editing Tools */}
+      <form
+        onSubmit={handleSaveProfile}
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-6"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex items-center gap-4 min-w-0">
+            <img
+              src={profilePicture || '/images/tersia-kroonstad.webp'}
+              alt={fullName || user.username}
+              referrerPolicy="no-referrer"
+              onError={(e) => {
+                const target = e.currentTarget;
+                if (!target.dataset.fb) {
+                  target.dataset.fb = '1';
+                  target.src = '/images/tersia-kroonstad.webp';
+                }
+              }}
+              className="w-16 h-16 rounded-xl object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+            />
+            <div className="min-w-0 space-y-1">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <UserCircleIcon className="w-5 h-5 text-[#0F2D25] dark:text-[#C9A35D] shrink-0" />
+                <span className="truncate">{fullName || user.username}</span>
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                {user.email || user.username} · {user.role === 'user' ? 'Property Seeker' : user.role} · KYC{' '}
+                {user.kycStatus || (user.isVerified ? 'Approved' : 'Pending')}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <label
+              htmlFor="account-avatar-upload"
+              className="cursor-pointer px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+            >
+              Change Photo
+              <input
+                id="account-avatar-upload"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                className="sr-only"
+                onChange={handleAvatarUpload}
+              />
+            </label>
+            {profilePicture && (
+              <button
+                type="button"
+                onClick={handleRemoveAvatar}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors whitespace-nowrap"
+              >
+                Remove Photo
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div>
+            <label htmlFor="profile-full-name" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              Full Name
+            </label>
+            <input
+              id="profile-full-name"
+              type="text"
+              required
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              placeholder="Your full name"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0F2D25] dark:focus:ring-[#C9A35D]"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="profile-email" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              Email Address
+            </label>
+            <input
+              id="profile-email"
+              type="email"
+              value={emailInput}
+              onChange={(e) => setEmailInput(e.target.value)}
+              placeholder="name@domain.com"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0F2D25] dark:focus:ring-[#C9A35D]"
+            />
+            {emailValidation && emailInput.trim() !== (user.email || '').trim() && (
+              <p
+                className={`mt-1 text-xs ${
+                  emailValidation.valid ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {emailValidation.valid
+                  ? 'Saving will send a confirmation link to this new email.'
+                  : emailValidation.reason}
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label htmlFor="profile-phone" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              Phone Number
+            </label>
+            <input
+              id="profile-phone"
+              type="tel"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              placeholder="+27 82 123 4567"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0F2D25] dark:focus:ring-[#C9A35D]"
+            />
+            {phoneValidation && (
+              <p
+                className={`mt-1 text-xs ${
+                  phoneValidation.valid ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {phoneValidation.valid
+                  ? `${phoneValidation.countryHint || 'Phone verified'} · ${phoneValidation.digitsCount} digits`
+                  : phoneValidation.reason}
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label htmlFor="profile-country" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              Country / Primary Market
+            </label>
+            <select
+              id="profile-country"
+              value={country}
+              onChange={(e) => setCountry(e.target.value)}
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0F2D25] dark:focus:ring-[#C9A35D]"
+            >
+              {SETTINGS_COUNTRIES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="profile-location-pref" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              Preferred City / Suburb
+            </label>
+            <input
+              id="profile-location-pref"
+              type="text"
+              value={locationPreference}
+              onChange={(e) => setLocationPreference(e.target.value)}
+              placeholder="e.g. Cape Town, Sandton, Westlands"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0F2D25] dark:focus:ring-[#C9A35D]"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label htmlFor="profile-budget-min" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                Min Budget (USD)
+              </label>
+              <input
+                id="profile-budget-min"
+                type="number"
+                min={0}
+                step={1000}
+                value={budgetMin}
+                onChange={(e) => setBudgetMin(e.target.value)}
+                placeholder="50000"
+                className="w-full px-3 py-2.5 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0F2D25] dark:focus:ring-[#C9A35D]"
+              />
+            </div>
+            <div>
+              <label htmlFor="profile-budget-max" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                Max Budget (USD)
+              </label>
+              <input
+                id="profile-budget-max"
+                type="number"
+                min={0}
+                step={1000}
+                value={budgetMax}
+                onChange={(e) => setBudgetMax(e.target.value)}
+                placeholder="450000"
+                className="w-full px-3 py-2.5 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0F2D25] dark:focus:ring-[#C9A35D]"
+              />
+            </div>
+            {(budgetMin || budgetMax) && (
+              <p className="col-span-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                Display range: {budgetMin ? formatCurrency(Number(budgetMin)) : 'Any'} –{' '}
+                {budgetMax ? formatCurrency(Number(budgetMax)) : 'Any'} ({currency})
+              </p>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={handleResetProfileForm}
+            className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+          >
+            Reset
+          </button>
+          <button
+            type="submit"
+            disabled={savingProfile}
+            className="px-5 py-2.5 rounded-lg bg-[#0F2D25] hover:bg-[#173f34] disabled:opacity-60 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+          >
+            {savingProfile ? 'Saving Profile...' : 'Save Profile Changes'}
+          </button>
+        </div>
+      </form>
+
+      {/* Section 2: Workspace, Currency, Theme & Notification Settings */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-5">
+          <div>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Workspace &amp; Display Settings
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Customize currency conversion, interface appearance, and notification delivery.
+            </p>
+          </div>
+
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-4 py-2 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">Display Currency</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Converts property prices and budgets across your dashboard
+                </p>
+              </div>
+              <select
+                aria-label="Preferred Display Currency"
+                value={currency}
+                onChange={(e) => {
+                  const next = e.target.value as Currency;
+                  setCurrency(next);
+                  onUpdateUser?.({ currency: next });
+                  addToast(`Display currency switched to ${next}.`, 'success');
+                }}
+                className="px-3 py-2 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+              >
+                {Object.keys(CURRENCY_SYMBOLS).map((c) => (
+                  <option key={c} value={c}>
+                    {c} ({CURRENCY_SYMBOLS[c as Currency]})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {onThemeToggle && (
+              <div className="flex items-center justify-between gap-4 py-2 border-b border-slate-100 dark:border-slate-800">
+                <div>
+                  <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">Interface Theme</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Current appearance: {theme === 'dark' ? 'Dark Mode' : 'Light Mode'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onThemeToggle}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors whitespace-nowrap"
+                >
+                  {theme === 'dark' ? <SunIcon className="w-4 h-4 text-amber-400" /> : <MoonIcon className="w-4 h-4" />}
+                  <span>Switch to {theme === 'dark' ? 'Light' : 'Dark'}</span>
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-4 py-2 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">Property Alert Digest</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  How often matching listing alerts are sent
+                </p>
+              </div>
+              <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+                {(['instant', 'daily', 'weekly'] as const).map((cadence) => (
+                  <button
+                    key={cadence}
+                    type="button"
+                    onClick={() => updatePref({ alertCadence: cadence })}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold capitalize transition-colors whitespace-nowrap ${
+                      prefs.alertCadence === cadence
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {cadence}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {[
+              {
+                key: 'tourReminders' as const,
+                title: 'Viewing & Tour Reminders',
+                desc: 'Receive confirmation updates and 24-hour reminders for scheduled property tours',
+              },
+              {
+                key: 'messageNotifications' as const,
+                title: 'Direct Agent Message Alerts',
+                desc: 'Notify when agents reply to property or lease inquiries',
+              },
+              {
+                key: 'marketInsights' as const,
+                title: 'Regional Market Reports',
+                desc: 'Monthly yield benchmarks and suburb price updates',
+              },
+            ].map((item) => (
+              <label
+                key={item.key}
+                className="flex items-start justify-between gap-4 py-1.5 cursor-pointer"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">{item.title}</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">{item.desc}</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs[item.key]}
+                  onChange={(e) => updatePref({ [item.key]: e.target.checked })}
+                  className="mt-1 h-4 w-4 rounded border-slate-300 text-[#0F2D25] focus:ring-[#0F2D25]"
+                />
+              </label>
+            ))}
+          </div>
+        </div>
+
+        {/* Section 3: Password Update & Session Controls */}
+        <div className="space-y-6">
+          <form
+            onSubmit={handleChangePassword}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <KeyIcon className="w-5 h-5 text-[#0F2D25] dark:text-[#C9A35D]" />
+                  <span>Password &amp; Sign-In Security</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Update your AfriEstate password or configure extra session protection.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleToggle2FA}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                  twoFactorEnabled
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                }`}
+              >
+                2FA {twoFactorEnabled ? 'Enabled' : 'Disabled'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label htmlFor="settings-new-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  New Password
+                </label>
+                <input
+                  id="settings-new-password"
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Minimum 8 characters"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0F2D25]"
+                />
+              </div>
+              <div>
+                <label htmlFor="settings-confirm-password" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Confirm New Password
+                </label>
+                <input
+                  id="settings-confirm-password"
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0F2D25]"
+                />
+              </div>
+            </div>
+
+            {newPassword && (
+              <div className="flex flex-wrap gap-3 text-xs text-slate-500 dark:text-slate-400">
+                {[
+                  { label: '8+ chars', ok: passwordChecks.length },
+                  { label: 'Uppercase', ok: passwordChecks.uppercase },
+                  { label: 'Lowercase', ok: passwordChecks.lowercase },
+                  { label: 'Number', ok: passwordChecks.number },
+                  { label: 'Symbol', ok: passwordChecks.special },
+                ].map((rule) => (
+                  <span
+                    key={rule.label}
+                    className={`inline-flex items-center gap-1 ${
+                      rule.ok ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : ''
+                    }`}
+                  >
+                    <CheckCircleIcon className="w-3.5 h-3.5" />
+                    {rule.label}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowAuditTools((prev) => !prev)}
+                className="text-xs font-semibold text-[#0F2D25] dark:text-[#C9A35D] hover:underline"
+              >
+                {showAuditTools ? 'Hide Password & Breach Audit' : 'Run Password Strength & Breach Check'}
+              </button>
+              <button
+                type="submit"
+                disabled={updatingPassword || !newPassword}
+                className="px-4 py-2 rounded-lg bg-[#0F2D25] hover:bg-[#173f34] disabled:opacity-50 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+              >
+                {updatingPassword ? 'Updating...' : 'Update Password'}
+              </button>
+            </div>
+          </form>
+
+          {/* Session & Account Actions */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <ShieldCheckIcon className="w-5 h-5 text-[#0F2D25] dark:text-[#C9A35D]" />
+                <span>Session &amp; Data Controls</span>
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Signed in as <span className="font-semibold text-slate-700 dark:text-slate-200">{user.email || user.username}</span> ·{' '}
+                <span className="font-mono tabular-nums">{savedPropertiesCount}</span> saved homes ·{' '}
+                <span className="font-mono tabular-nums">{tourRequests.length}</span> tours
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleExportAccountSnapshot}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+              >
+                <ArrowDownTrayIcon className="w-4 h-4" />
+                <span>Export Account Data (JSON)</span>
+              </button>
+
+              {onLogout && (
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                >
+                  <ArrowRightOnRectangleIcon className="w-4 h-4" />
+                  <span>Log Out of AfriEstate</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {showAuditTools && (
+        <WidgetTabGroup
+          title="Password Strength &amp; Breach Exposure Audit"
+          subtitle="Test candidate passwords locally and check if your email has appeared in any historical breach."
+          toolIds={['password-strength', 'breach-checker']}
+        />
+      )}
+    </div>
+  );
+};
 
 const PaymentsView: React.FC<{
   user: User;
@@ -1507,12 +2719,6 @@ const PaymentsView: React.FC<{
           )}
         </div>
       </div>
-
-      <WidgetTabGroup
-        title="Card, Banking & Contact Validation Tools"
-        subtitle="Verify payment card numbers, card networks, IBAN payout details, and contact credentials before settling bookings or holding deposits."
-        toolIds={['validate-cc', 'cc-type', 'validate-iban', 'validate-email', 'validate-phone']}
-      />
     </div>
   );
 };

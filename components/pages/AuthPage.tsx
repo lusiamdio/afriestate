@@ -1,6 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
-import { isValidEmail, sanitizeText } from '../../lib/security';
+import {
+  sanitizeText,
+  validateEmailDetailed,
+  validatePhoneDetailed,
+} from '../../lib/security';
 import { createKycVerification } from '../../lib/kyc';
 import { usePlatformState } from '../../contexts/PlatformStateContext';
 import { GmailIcon, OutlookIcon } from '../icons/SocialIcons';
@@ -242,9 +246,10 @@ const ProviderAuthButtons: React.FC<{
 
   const handleMagicLinkSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = providerEmail.trim().toLowerCase();
-    if (!cleaned || !cleaned.includes('@')) {
-      setError('Please enter a valid email address.');
+    const emailCheck = validateEmailDetailed(providerEmail);
+    const cleaned = emailCheck.normalized;
+    if (!emailCheck.valid) {
+      setError(emailCheck.reason || 'Please enter a valid email address.');
       return;
     }
 
@@ -440,9 +445,10 @@ const AuthPage: React.FC<AuthPageProps> = ({
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    const cleanedEmail = loginEmail.trim().toLowerCase();
-    if (!isValidEmail(cleanedEmail)) {
-      setError('Please enter a valid email address.');
+    const emailCheck = validateEmailDetailed(loginEmail);
+    const cleanedEmail = emailCheck.normalized;
+    if (!emailCheck.valid) {
+      setError(emailCheck.reason || 'Please enter a valid email address.');
       return;
     }
     setSubmitting(true);
@@ -490,14 +496,15 @@ const AuthPage: React.FC<AuthPageProps> = ({
   const handleUserSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    const cleanedEmail = userForm.email.trim().toLowerCase();
+    const emailCheck = validateEmailDetailed(userForm.email);
+    const cleanedEmail = emailCheck.normalized;
     const cleanedName = sanitizeText(userForm.fullName, 120);
     if (!cleanedName || cleanedName.length < 2) {
       setError('Please enter your full name.');
       return;
     }
-    if (!isValidEmail(cleanedEmail)) {
-      setError('Please enter a valid email address.');
+    if (!emailCheck.valid) {
+      setError(emailCheck.reason || 'Please enter a valid email address.');
       return;
     }
     if (!isPasswordStrong(userForm.password).all) {
@@ -553,8 +560,23 @@ const AuthPage: React.FC<AuthPageProps> = ({
   const handleAgentSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    const cleanedName = sanitizeText(agentForm.fullName, 120);
+    if (!cleanedName || cleanedName.length < 2) {
+      setError('Please enter your full name or agency name.');
+      return;
+    }
+    const emailCheck = validateEmailDetailed(agentForm.email);
+    if (!emailCheck.valid) {
+      setError(emailCheck.reason || 'Please enter a valid work email address.');
+      return;
+    }
     if (!isPasswordStrong(agentForm.password).all) {
       setError('Password does not meet security requirements.');
+      return;
+    }
+    const phoneCheck = validatePhoneDetailed(agentForm.phone);
+    if (!phoneCheck.valid) {
+      setError(phoneCheck.reason || 'Please enter a valid contact phone number.');
       return;
     }
     if (!agentIdDoc) {
@@ -568,8 +590,7 @@ const AuthPage: React.FC<AuthPageProps> = ({
 
     setSubmitting(true);
     try {
-      const cleanedEmail = agentForm.email.trim().toLowerCase();
-      const cleanedName = sanitizeText(agentForm.fullName, 120);
+      const cleanedEmail = emailCheck.normalized;
       const { data, error } = await supabase.auth.signUp({
         email: cleanedEmail,
         password: agentForm.password,
@@ -577,7 +598,7 @@ const AuthPage: React.FC<AuthPageProps> = ({
           data: {
             full_name: cleanedName,
             role: 'agent',
-            phone: sanitizeText(agentForm.phone, 40),
+            phone: sanitizeText(phoneCheck.normalized, 40),
             officeAddress: sanitizeText(agentForm.officeAddress, 200),
             businessRegNumber: sanitizeText(agentForm.businessRegNumber, 80),
             agentLicense: sanitizeText(agentForm.agentLicense, 80),
@@ -605,9 +626,28 @@ const AuthPage: React.FC<AuthPageProps> = ({
   };
 
   const handleInvestorNext = () => {
-    if (investorStep === 1 && !isPasswordStrong(investorForm.password).all) {
-      setError('Password does not meet security requirements.');
-      return;
+    if (investorStep === 1) {
+      const cleanedName = sanitizeText(investorForm.fullName, 120);
+      if (!cleanedName || cleanedName.length < 2) {
+        setError('Please enter your full name.');
+        return;
+      }
+      const emailCheck = validateEmailDetailed(investorForm.email);
+      if (!emailCheck.valid) {
+        setError(emailCheck.reason || 'Please enter a valid email address.');
+        return;
+      }
+      if (!isPasswordStrong(investorForm.password).all) {
+        setError('Password does not meet security requirements.');
+        return;
+      }
+    }
+    if (investorStep === 2) {
+      const phoneCheck = validatePhoneDetailed(investorForm.phone);
+      if (!phoneCheck.valid) {
+        setError(phoneCheck.reason || 'Please enter a valid contact phone number.');
+        return;
+      }
     }
     setError('');
     setInvestorStep((s) => s + 1);
@@ -616,6 +656,18 @@ const AuthPage: React.FC<AuthPageProps> = ({
   const handleInvestorSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    const emailCheck = validateEmailDetailed(investorForm.email);
+    if (!emailCheck.valid) {
+      setError(emailCheck.reason || 'Please enter a valid email address.');
+      setInvestorStep(1);
+      return;
+    }
+    const phoneCheck = validatePhoneDetailed(investorForm.phone);
+    if (!phoneCheck.valid) {
+      setError(phoneCheck.reason || 'Please enter a valid phone number.');
+      setInvestorStep(2);
+      return;
+    }
     if (!investorIdDoc) {
       setError('Please upload your Proof of Identity.');
       return;
@@ -627,7 +679,7 @@ const AuthPage: React.FC<AuthPageProps> = ({
 
     setSubmitting(true);
     try {
-      const cleanedEmail = investorForm.email.trim().toLowerCase();
+      const cleanedEmail = emailCheck.normalized;
       const cleanedName = sanitizeText(investorForm.fullName, 120);
       const { data, error } = await supabase.auth.signUp({
         email: cleanedEmail,
@@ -636,7 +688,7 @@ const AuthPage: React.FC<AuthPageProps> = ({
           data: {
             full_name: cleanedName,
             role: 'investor',
-            phone: sanitizeText(investorForm.phone, 40),
+            phone: sanitizeText(phoneCheck.normalized, 40),
             investment_type: sanitizeText(investorForm.investmentType, 40),
             company_name: sanitizeText(investorForm.companyName, 120),
           },
@@ -667,9 +719,10 @@ const AuthPage: React.FC<AuthPageProps> = ({
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    const cleanedResetEmail = resetEmail.trim().toLowerCase();
-    if (!isValidEmail(cleanedResetEmail)) {
-      setError('Please enter a valid registered email address.');
+    const emailCheck = validateEmailDetailed(resetEmail);
+    const cleanedResetEmail = emailCheck.normalized;
+    if (!emailCheck.valid) {
+      setError(emailCheck.reason || 'Please enter a valid registered email address.');
       return;
     }
     setSubmitting(true);
@@ -910,6 +963,14 @@ const AuthPage: React.FC<AuthPageProps> = ({
                   onChange={(e) => setLoginEmail(e.target.value)}
                   placeholder="name@company.com"
                   autoComplete="email"
+                  note={
+                    loginEmail.trim()
+                      ? (() => {
+                          const res = validateEmailDetailed(loginEmail);
+                          return res.valid ? 'Email format verified' : res.reason;
+                        })()
+                      : undefined
+                  }
                 />
 
                 <div>
@@ -1097,6 +1158,14 @@ const AuthPage: React.FC<AuthPageProps> = ({
                   value={userForm.email}
                   onChange={(e) => setUserForm((p) => ({ ...p, email: e.target.value }))}
                   placeholder="amara@example.com"
+                  note={
+                    userForm.email.trim()
+                      ? (() => {
+                          const res = validateEmailDetailed(userForm.email);
+                          return res.valid ? 'Email format verified' : res.reason;
+                        })()
+                      : undefined
+                  }
                 />
                 <AuthInput
                   label="Password"
@@ -1190,6 +1259,14 @@ const AuthPage: React.FC<AuthPageProps> = ({
                     type="email"
                     value={agentForm.email}
                     onChange={(e) => setAgentForm((p) => ({ ...p, email: e.target.value }))}
+                    note={
+                      agentForm.email.trim()
+                        ? (() => {
+                            const res = validateEmailDetailed(agentForm.email);
+                            return res.valid ? 'Email format verified' : res.reason;
+                          })()
+                        : undefined
+                    }
                   />
                 </div>
                 <AuthInput
@@ -1218,6 +1295,16 @@ const AuthPage: React.FC<AuthPageProps> = ({
                     type="tel"
                     value={agentForm.phone}
                     onChange={(e) => setAgentForm((p) => ({ ...p, phone: e.target.value }))}
+                    note={
+                      agentForm.phone.trim()
+                        ? (() => {
+                            const res = validatePhoneDetailed(agentForm.phone);
+                            return res.valid
+                              ? `${res.countryHint || 'Phone verified'} (${res.digitsCount} digits)`
+                              : res.reason;
+                          })()
+                        : undefined
+                    }
                   />
                   <AuthInput
                     label="Business Reg. Number"
@@ -1311,6 +1398,14 @@ const AuthPage: React.FC<AuthPageProps> = ({
                       type="email"
                       value={investorForm.email}
                       onChange={(e) => setInvestorForm((p) => ({ ...p, email: e.target.value }))}
+                      note={
+                        investorForm.email.trim()
+                          ? (() => {
+                              const res = validateEmailDetailed(investorForm.email);
+                              return res.valid ? 'Email format verified' : res.reason;
+                            })()
+                          : undefined
+                      }
                     />
                     <AuthInput
                       label="Password"
@@ -1350,6 +1445,16 @@ const AuthPage: React.FC<AuthPageProps> = ({
                       type="tel"
                       value={investorForm.phone}
                       onChange={(e) => setInvestorForm((p) => ({ ...p, phone: e.target.value }))}
+                      note={
+                        investorForm.phone.trim()
+                          ? (() => {
+                              const res = validatePhoneDetailed(investorForm.phone);
+                              return res.valid
+                                ? `${res.countryHint || 'Phone verified'} (${res.digitsCount} digits)`
+                                : res.reason;
+                            })()
+                          : undefined
+                      }
                     />
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
@@ -1382,7 +1487,7 @@ const AuthPage: React.FC<AuthPageProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setInvestorStep(3)}
+                        onClick={handleInvestorNext}
                         className="px-6 py-3 rounded-xl bg-[#0B1F1A] hover:bg-emerald-900 dark:bg-amber-400 dark:text-slate-950 text-white text-sm font-semibold"
                       >
                         Continue
@@ -1441,6 +1546,14 @@ const AuthPage: React.FC<AuthPageProps> = ({
                 value={resetEmail}
                 onChange={(e) => setResetEmail(e.target.value)}
                 placeholder="name@company.com"
+                note={
+                  resetEmail.trim()
+                    ? (() => {
+                        const res = validateEmailDetailed(resetEmail);
+                        return res.valid ? 'Email format verified' : res.reason;
+                      })()
+                    : undefined
+                }
               />
               <button
                 type="submit"
@@ -1540,9 +1653,9 @@ const AuthPage: React.FC<AuthPageProps> = ({
               </button>
             </div>
             <WidgetTabGroup
-              title="Credential Strength, Email &amp; Phone Verification"
-              subtitle="Test password resilience, validate email and international phone formatting, and check historical breach exposure."
-              toolIds={['password-strength', 'breach-checker', 'validate-email', 'validate-phone']}
+              title="Password Strength &amp; Breach Exposure Audit"
+              subtitle="Test password resilience and check historical data breach exposure before completing registration."
+              toolIds={['password-strength', 'breach-checker']}
             />
           </div>
         </div>
