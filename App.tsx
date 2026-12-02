@@ -5,7 +5,7 @@ import Header from './components/Header';
 import Footer from './components/Footer';
 import Hero from './components/Hero';
 import PropertyList from './components/PropertyList';
-import { CATEGORIES, AGENT_ACHIEVEMENTS, INVESTOR_ACHIEVEMENTS, DEFAULT_BLOG_POSTS } from './constants';
+import { CATEGORIES, AGENT_ACHIEVEMENTS, INVESTOR_ACHIEVEMENTS, DEFAULT_BLOG_POSTS, NEIGHBORHOOD_GUIDES } from './constants';
 import type { Property, SearchFilters, TourRequest, User, Message, Review, CalendarEvent, AgentProfile, Lead, Achievement, InvestorSettings, InvestmentRequest, BlogPost, Notification } from './types';
 import { ListingType, PropertyType, PropertyStatus, NotificationType } from './types';
 import CategoryCard from './components/CategoryCard';
@@ -113,8 +113,16 @@ import {
   PopiaCompliancePage,
 } from './components/pages/LegalCompliancePages';
 import { usePlatformState } from './contexts/PlatformStateContext';
+import PageNavigationBar from './components/PageNavigationBar';
+import {
+  applyClientSeoMetadata,
+  buildPagePath,
+  buildSeoMetadataForRoute,
+  resolveRouteFromLocation,
+  type AppPage,
+} from './lib/seoRouting';
 
-type Page = 'home' | 'about' | 'services' | 'contact' | 'pricing' | 'rent-a-car' | 'find-wellness' | 'book-a-stay' | 'long-term-stays' | 'book-flights' | 'auth' | 'property-detail' | 'neighborhood-explorer' | 'find-professional' | 'hotel-registration' | 'list-service' | 'list-transport' | 'list-wellness' | 'dashboard' | 'seeker-dashboard' | 'agent-platform' | 'investor-platform' | 'compare' | 'privacy-policy' | 'data-protection' | 'popia';
+type Page = AppPage;
 
 const initialFilters: SearchFilters = {
     location: '',
@@ -175,40 +183,125 @@ const blogSchema = {
 const App: React.FC = () => {
   const { settings, roleControls, userOverrides, applyListingOverrides, lastAction } = useAdminState();
   const { setSessionUser, setAuthLoading, updateSharedJourney } = usePlatformState();
-  const [page, setPage] = useState<Page>('home');
+  const initialResolvedRoute = useMemo(() => {
+    if (typeof window === 'undefined') return { page: 'home' as Page };
+    return resolveRouteFromLocation(window.location.pathname, window.location.search);
+  }, []);
+  const [page, setPage] = useState<Page>(initialResolvedRoute.page);
+  const [pendingPropertyIdFromUrl, setPendingPropertyIdFromUrl] = useState<string | undefined>(
+    initialResolvedRoute.propertyId
+  );
+  const [navHistory, setNavHistory] = useState<{ entries: string[]; index: number }>(() => {
+    const startPath =
+      typeof window !== 'undefined'
+        ? buildPagePath(initialResolvedRoute.page, {
+            propertyId: initialResolvedRoute.propertyId,
+            neighborhoodId: initialResolvedRoute.neighborhoodId,
+            authView: initialResolvedRoute.authView,
+          })
+        : '/';
+    return { entries: [startPath], index: 0 };
+  });
   const [transportListMode, setTransportListMode] = useState<'hire' | 'sale'>('hire');
   const [filters, setFilters] = useState<SearchFilters>(initialFilters);
-  
-  const scrollToSection = (targetPage: Page, sectionId?: string) => {
-    if (targetPage !== 'property-detail') {
+  const allPropertiesRef = useRef<Property[]>([]);
+
+  const navigateToPage = (
+    targetPage: Page,
+    options?: {
+      sectionId?: string;
+      property?: Property | null;
+      neighborhoodId?: string;
+      authView?: AuthView;
+      replace?: boolean;
+      fromPopState?: boolean;
+    }
+  ) => {
+    const targetProp = options?.property;
+    const targetNeighborhoodId =
+      options && 'neighborhoodId' in options ? options.neighborhoodId : undefined;
+    const targetAuthView = options?.authView;
+
+    if (targetProp) {
+      setSelectedProperty(targetProp);
+      setPendingPropertyIdFromUrl(targetProp.id);
+    } else if (targetPage !== 'property-detail') {
+      setPendingPropertyIdFromUrl(undefined);
+    }
+
+    if (targetPage === 'neighborhood-explorer' && targetNeighborhoodId !== undefined) {
+      setInitialNeighborhoodId(targetNeighborhoodId);
+    } else if (targetPage !== 'neighborhood-explorer' && options?.fromPopState) {
+      setInitialNeighborhoodId(undefined);
+    }
+
+    if (targetPage === 'auth' && targetAuthView) {
+      setAuthPageView(targetAuthView);
+    }
+
+    const nextPath = buildPagePath(targetPage, {
+      propertyId: targetPage === 'property-detail' ? targetProp?.id || pendingPropertyIdFromUrl : undefined,
+      neighborhoodId: targetPage === 'neighborhood-explorer' ? targetNeighborhoodId : undefined,
+      authView: targetPage === 'auth' ? targetAuthView || authPageView : undefined,
+    });
+
+    if (!options?.fromPopState && typeof window !== 'undefined') {
+      const currentFull = `${window.location.pathname}${window.location.search}`;
       try {
-        const nextUrl = new URL(window.location.href);
-        if (nextUrl.searchParams.has('property')) {
-          nextUrl.searchParams.delete('property');
-          window.history.replaceState({}, '', nextUrl.toString());
+        if (options?.replace || currentFull === nextPath) {
+          window.history.replaceState(
+            {
+              page: targetPage,
+              propertyId: targetProp?.id,
+              neighborhoodId: targetNeighborhoodId,
+              authView: targetAuthView,
+            },
+            '',
+            nextPath
+          );
+        } else {
+          window.history.pushState(
+            {
+              page: targetPage,
+              propertyId: targetProp?.id,
+              neighborhoodId: targetNeighborhoodId,
+              authView: targetAuthView,
+            },
+            '',
+            nextPath
+          );
+          setNavHistory((prev) => {
+            const nextEntries = prev.entries.slice(0, prev.index + 1);
+            nextEntries.push(nextPath);
+            return { entries: nextEntries, index: nextEntries.length - 1 };
+          });
         }
       } catch {
-        // ignore URL manipulation issues
+        // ignore history API errors in restricted sandboxes
       }
     }
-    if (page !== targetPage) {
-      setPage(targetPage);
-      setTimeout(() => {
-        const element = sectionId ? document.getElementById(sectionId) : null;
-        if (element) {
-          element.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        } else {
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }
-      }, 150);
-    } else {
-      const element = sectionId ? document.getElementById(sectionId) : null;
+
+    const didChangePage = page !== targetPage;
+    setPage(targetPage);
+
+    const scrollNow = () => {
+      const element = options?.sectionId ? document.getElementById(options.sectionId) : null;
       if (element) {
         element.scrollIntoView({ behavior: 'smooth', block: 'start' });
       } else {
         window.scrollTo({ top: 0, behavior: 'smooth' });
       }
+    };
+
+    if (didChangePage) {
+      setTimeout(scrollNow, 120);
+    } else {
+      scrollNow();
     }
+  };
+
+  const scrollToSection = (targetPage: Page, sectionId?: string) => {
+    navigateToPage(targetPage, { sectionId });
   };
   
   const [allProperties, setAllProperties] = useState<Property[]>([]);
@@ -292,15 +385,24 @@ const App: React.FC = () => {
   const [isCalculatorOpen, setIsCalculatorOpen] = useState(false);
   const [isTourModalOpen, setIsTourModalOpen] = useState(false);
   const [isCompareModalOpen, setIsCompareModalOpen] = useState(false);
-  const [authPageView, setAuthPageView] = useState<AuthView>('login');
+  const [authPageView, setAuthPageView] = useState<AuthView>(() => {
+    const viewParam = initialResolvedRoute.authView;
+    if (
+      viewParam === 'signup' ||
+      viewParam === 'userSignup' ||
+      viewParam === 'agentSignup' ||
+      viewParam === 'investorSignup'
+    ) {
+      return viewParam;
+    }
+    return 'login';
+  });
   const openAuthPage = (view: AuthView = 'login', returnToPage?: Page) => {
     const redirectTarget = returnToPage || (page !== 'auth' && page !== 'home' ? page : null);
     if (redirectTarget) {
       setPendingAuthRedirect(redirectTarget);
     }
-    setAuthPageView(view);
-    setPage('auth');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToPage('auth', { authView: view });
   };
   const openDashboardPage = (target: 'dashboard' | 'seeker-dashboard' | 'agent-platform' | 'investor-platform' = 'dashboard') => {
     scrollToSection(target);
@@ -322,7 +424,9 @@ const App: React.FC = () => {
   const [isTermsOfServiceModalOpen, setIsTermsOfServiceModalOpen] = useState(false);
   const [isCareersModalOpen, setIsCareersModalOpen] = useState(false);
   const [isApplicationModalOpen, setIsApplicationModalOpen] = useState(false);
-  const [initialNeighborhoodId, setInitialNeighborhoodId] = useState<string | undefined>(undefined);
+  const [initialNeighborhoodId, setInitialNeighborhoodId] = useState<string | undefined>(
+    initialResolvedRoute.neighborhoodId
+  );
   const [isServiceRegistrationModalOpen, setIsServiceRegistrationModalOpen] = useState(false);
   const [isBlogDetailModalOpen, setIsBlogDetailModalOpen] = useState(false);
   const [selectedBlogPost, setSelectedBlogPost] = useState<BlogPost | null>(null);
@@ -611,12 +715,109 @@ const App: React.FC = () => {
     }
   }, [lastAction, currentUser]);
 
-  // Keep document title synchronized with Super Admin general brand settings
+  // Keep allPropertiesRef current for browser Back/Forward property restoration
   useEffect(() => {
+    allPropertiesRef.current = allProperties;
+  }, [allProperties]);
+
+  // Normalize alias/redirect URLs on initial load and listen to browser Back/Forward (popstate)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (initialResolvedRoute.redirectNeeded) {
+      const canonical = buildPagePath(initialResolvedRoute.page, {
+        propertyId: initialResolvedRoute.propertyId,
+        neighborhoodId: initialResolvedRoute.neighborhoodId,
+        authView: initialResolvedRoute.authView,
+      });
+      try {
+        window.history.replaceState({ page: initialResolvedRoute.page }, '', canonical);
+      } catch {
+        // ignore
+      }
+    }
+
+    const handlePopState = () => {
+      const resolved = resolveRouteFromLocation(window.location.pathname, window.location.search);
+      const matchedProp = resolved.propertyId
+        ? allPropertiesRef.current.find((p) => String(p.id) === String(resolved.propertyId))
+        : undefined;
+      const nextPath = buildPagePath(resolved.page, {
+        propertyId: resolved.propertyId,
+        neighborhoodId: resolved.neighborhoodId,
+        authView: resolved.authView,
+      });
+
+      setNavHistory((prev) => {
+        const existingIdx = prev.entries.lastIndexOf(nextPath);
+        if (existingIdx >= 0) {
+          return { ...prev, index: existingIdx };
+        }
+        const entries = [...prev.entries, nextPath];
+        return { entries, index: entries.length - 1 };
+      });
+
+      navigateToPage(resolved.page, {
+        property: matchedProp || undefined,
+        neighborhoodId: resolved.neighborhoodId,
+        authView:
+          resolved.authView === 'signup' ||
+          resolved.authView === 'userSignup' ||
+          resolved.authView === 'agentSignup' ||
+          resolved.authView === 'investorSignup'
+            ? resolved.authView
+            : 'login',
+        fromPopState: true,
+      });
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Synchronize page title, meta tags, canonical URL, OpenGraph, Twitter Cards & Schema.org JSON-LD per page
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
     const brand = settings.siteName || 'AfriEstate';
     const tag = settings.tagline || 'Real Estate for Real People';
-    document.title = `${brand} — ${tag}`;
-  }, [settings.siteName, settings.tagline]);
+    const matchedNeighborhood = initialNeighborhoodId
+      ? NEIGHBORHOOD_GUIDES.find((n) => n.id === initialNeighborhoodId)
+      : undefined;
+
+    const seoBundle = buildSeoMetadataForRoute({
+      page,
+      origin: window.location.origin,
+      brandName: brand,
+      tagline: tag,
+      property:
+        page === 'property-detail' && selectedProperty
+          ? {
+              id: selectedProperty.id,
+              title: selectedProperty.title,
+              location: `${selectedProperty.address.street}, ${selectedProperty.address.city}, ${selectedProperty.country}`,
+              price: selectedProperty.price,
+              currency,
+              description: selectedProperty.description,
+              images: selectedProperty.images,
+              bedrooms: selectedProperty.details?.beds,
+              bathrooms: selectedProperty.details?.baths,
+              sqft: selectedProperty.details?.area,
+              listingType: selectedProperty.listingType,
+              propertyType: selectedProperty.propertyType,
+              agent: selectedProperty.agent,
+            }
+          : undefined,
+      neighborhoodId: initialNeighborhoodId,
+      neighborhoodName: matchedNeighborhood?.name,
+    });
+    applyClientSeoMetadata(seoBundle);
+  }, [
+    page,
+    selectedProperty,
+    initialNeighborhoodId,
+    currency,
+    settings.siteName,
+    settings.tagline,
+  ]);
 
   // Enforce active role/user suspension & overrides pushed from Super Admin
   const currentUserOverride = useMemo(() => {
@@ -635,7 +836,7 @@ const App: React.FC = () => {
       addToast('Account access has been suspended by Platform Administration.', 'error');
       setCurrentUser(null);
       if (['dashboard', 'seeker-dashboard', 'agent-platform', 'investor-platform'].includes(page)) {
-        setPage('home');
+        navigateToPage('home');
       }
     }
   }, [currentUser, currentUserOverride?.status, effectiveRolePolicy?.canLogin, addToast]);
@@ -663,12 +864,13 @@ const App: React.FC = () => {
         setIsLoadingProperties(false);
 
         try {
-          const sharedPropertyId = new URLSearchParams(window.location.search).get('property');
-          if (sharedPropertyId) {
-            const matched = hydratedProps.find(p => String(p.id) === sharedPropertyId);
+          const targetPropId =
+            pendingPropertyIdFromUrl || new URLSearchParams(window.location.search).get('property');
+          if (targetPropId) {
+            const matched = hydratedProps.find(p => String(p.id) === String(targetPropId));
             if (matched) {
               setSelectedProperty(matched);
-              setPage('property-detail');
+              navigateToPage('property-detail', { property: matched, replace: true });
             }
           }
         } catch {
@@ -1061,16 +1263,7 @@ const App: React.FC = () => {
 
   const handleOpenDetailModal = async (property: Property) => {
     withRoleGate(property, async (p) => {
-        setSelectedProperty(p);
-        setPage('property-detail');
-        try {
-          const nextUrl = new URL(window.location.href);
-          nextUrl.searchParams.set('property', String(p.id));
-          window.history.replaceState({}, '', nextUrl.toString());
-        } catch {
-          // ignore URL history issues
-        }
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        navigateToPage('property-detail', { property: p });
         await incrementPropertyView(p.id);
         setAllProperties(prev => prev.map(item => item.id === p.id ? { ...item, views: (item.views || 0) + 1 } : item));
         try {
@@ -1165,8 +1358,7 @@ const App: React.FC = () => {
   const handleLogin = () => {
       const target = pendingAuthRedirect || 'home';
       setPendingAuthRedirect(null);
-      setPage(target);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      navigateToPage(target);
   };
   
   const handleLogout = async () => {
@@ -1188,7 +1380,7 @@ const App: React.FC = () => {
     setInvestmentRequests([]);
     setNotifications([]);
     if (['dashboard', 'seeker-dashboard', 'agent-platform', 'investor-platform', 'list-service', 'list-transport', 'list-wellness'].includes(page)) {
-      setPage('home');
+      navigateToPage('home');
     }
     setIsSessionWarningOpen(false);
   };
@@ -1226,7 +1418,7 @@ const App: React.FC = () => {
 
   const handleListPropertyClick = () => {
     if (!currentUser) {
-        setPage('pricing');
+        navigateToPage('pricing');
         return;
     }
 
@@ -1249,8 +1441,7 @@ const App: React.FC = () => {
 
   const handleListLongTermPropertyClick = () => {
     if (!currentUser) {
-      setPage('pricing');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      navigateToPage('pricing');
       return;
     }
     if (!canCurrentUserPublish()) return;
@@ -1496,9 +1687,7 @@ const App: React.FC = () => {
   };
 
   const handleOpenNeighborhoodExplorer = (neighborhoodId?: string) => {
-    setInitialNeighborhoodId(neighborhoodId);
-    setPage('neighborhood-explorer');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToPage('neighborhood-explorer', { neighborhoodId });
   };
   
   const handleSaveNeighborhoodToggle = (neighborhoodId: string) => {
@@ -1526,8 +1715,7 @@ const App: React.FC = () => {
   const handleOpenProviderServices = (service: string, neighborhoodFilter?: string) => {
     setProviderServiceFilter(service);
     setInitialNeighborhoodFilter(neighborhoodFilter);
-    setPage('find-professional');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToPage('find-professional');
   };
 
   const handlePlanSelect = (role: 'user' | 'agent' | 'investor') => {
@@ -1645,14 +1833,11 @@ const App: React.FC = () => {
               }}
               onLogin={handleLogin}
               onSwitchToPricing={() => scrollToSection('pricing')}
-              onSelectHotelManager={() => {
-                setPage('hotel-registration');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
+              onSelectHotelManager={() => navigateToPage('hotel-registration')}
               onSuperAdminLogin={() => {
                 setIsSuperAdminLoggedIn(true);
                 setPendingAuthRedirect(null);
-                setPage('home');
+                navigateToPage('home');
               }}
               onOpenPrivacyPolicy={() => scrollToSection('privacy-policy')}
               onOpenDataProtection={() => scrollToSection('data-protection')}
@@ -2481,7 +2666,7 @@ const App: React.FC = () => {
             notifications={notificationsWithReadStatus}
             readNotificationIds={readNotificationIds}
             onLoginClick={() => openAuthPage('login')}
-            onSignUpClick={() => setPage('pricing')}
+            onSignUpClick={() => navigateToPage('pricing')}
             onDashboardClick={() => openDashboardPage('dashboard')}
             onListPropertyClick={handleListPropertyClick}
             onNotificationClick={handleNotificationClick}
@@ -2524,6 +2709,32 @@ const App: React.FC = () => {
               setActiveTab('saved');
               scrollToSection('home', 'all-listings');
             }}
+          />
+          <PageNavigationBar
+            page={page}
+            canGoBack={navHistory.index > 0 || page !== 'home'}
+            canGoForward={navHistory.index < navHistory.entries.length - 1}
+            propertyId={selectedProperty?.id}
+            propertyTitle={selectedProperty?.title}
+            neighborhoodId={initialNeighborhoodId}
+            neighborhoodName={
+              initialNeighborhoodId
+                ? NEIGHBORHOOD_GUIDES.find((n) => n.id === initialNeighborhoodId)?.name
+                : undefined
+            }
+            onGoBack={() => {
+              if (navHistory.index > 0 && typeof window !== 'undefined') {
+                window.history.back();
+              } else {
+                navigateToPage('home');
+              }
+            }}
+            onGoForward={() => {
+              if (navHistory.index < navHistory.entries.length - 1 && typeof window !== 'undefined') {
+                window.history.forward();
+              }
+            }}
+            onGoHome={() => navigateToPage('home')}
           />
           <main className="flex-grow">
             {renderPage()}
@@ -2637,7 +2848,7 @@ const App: React.FC = () => {
               post={selectedBlogPost}
               onContactClick={() => {
                   setIsBlogDetailModalOpen(false);
-                  setPage('contact');
+                  navigateToPage('contact');
               }}
           />
        )}

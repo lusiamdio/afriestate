@@ -266,28 +266,28 @@ const Footer: React.FC<FooterProps> = ({
             </h3>
             <ul className="space-y-2.5 text-sm">
               <li>
-                <a href="#about" onClick={(e) => handleLinkClick(e, onAboutClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
+                <a href="/about" onClick={(e) => handleLinkClick(e, onAboutClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
                   {t.footer.aboutUs}
                 </a>
               </li>
               <li>
-                <a href="#contact" onClick={(e) => handleLinkClick(e, onContactClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
+                <a href="/contact" onClick={(e) => handleLinkClick(e, onContactClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
                   {t.footer.contact}
                 </a>
               </li>
               <li>
-                <a href="#careers" onClick={(e) => handleLinkClick(e, onCareersClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
+                <a href="/services" onClick={(e) => handleLinkClick(e, onCareersClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
                   {t.footer.careers}
                 </a>
               </li>
               <li>
-                <a href="#blog" onClick={(e) => handleLinkClick(e, onBlogClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
+                <a href="/#blog" onClick={(e) => handleLinkClick(e, onBlogClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
                   {t.footer.blog}
                 </a>
               </li>
               {flags.professionals && (
                 <li>
-                  <a href="#find-pro" onClick={(e) => handleLinkClick(e, onFindAProClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
+                  <a href="/find-professional" onClick={(e) => handleLinkClick(e, onFindAProClick)} className="text-slate-300 hover:text-amber-300 transition-colors">
                     {t.footer.findAPro}
                   </a>
                 </li>
@@ -296,36 +296,36 @@ const Footer: React.FC<FooterProps> = ({
                 <>
                   {flags.neighborhoods && (
                     <li>
-                      <button type="button" onClick={() => onPageJump('neighborhood-explorer')} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
+                      <a href="/neighborhoods" onClick={(e) => handleLinkClick(e, () => onPageJump('neighborhood-explorer'))} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
                         Neighborhood Explorer
-                      </button>
+                      </a>
                     </li>
                   )}
                   <li>
-                    <button type="button" onClick={() => onPageJump('pricing')} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
+                    <a href="/pricing" onClick={(e) => handleLinkClick(e, () => onPageJump('pricing'))} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
                       Plans &amp; Pricing
-                    </button>
+                    </a>
                   </li>
                   <li>
-                    <button type="button" onClick={() => onPageJump('seeker-dashboard')} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
+                    <a href="/seeker-dashboard" onClick={(e) => handleLinkClick(e, () => onPageJump('seeker-dashboard'))} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
                       Property Seeker Hub
-                    </button>
+                    </a>
                   </li>
                   <li>
-                    <button type="button" onClick={() => onPageJump('agent-platform')} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
+                    <a href="/agent-platform" onClick={(e) => handleLinkClick(e, () => onPageJump('agent-platform'))} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
                       Agent Platform
-                    </button>
+                    </a>
                   </li>
                   <li>
-                    <button type="button" onClick={() => onPageJump('investor-platform')} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
+                    <a href="/investor-platform" onClick={(e) => handleLinkClick(e, () => onPageJump('investor-platform'))} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
                       Investor Platform
-                    </button>
+                    </a>
                   </li>
                   {flags.hotelRegistration && (
                     <li>
-                      <button type="button" onClick={() => onPageJump('hotel-registration')} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
+                      <a href="/hotel-registration" onClick={(e) => handleLinkClick(e, () => onPageJump('hotel-registration'))} className="text-slate-300 hover:text-amber-300 transition-colors font-normal">
                         List a Hotel
-                      </button>
+                      </a>
                     </li>
                   )}
                 </>
@@ -371,56 +371,56 @@ const Footer: React.FC<FooterProps> = ({
                   <>
                     {flags.shortStays && (
                       <li>
-                        <button
-                          type="button"
-                          onClick={() => onPageJump('book-a-stay')}
+                        <a
+                          href="/book-a-stay"
+                          onClick={(e) => handleLinkClick(e, () => onPageJump('book-a-stay'))}
                           className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
                         >
                           Short-Term Stays
-                        </button>
+                        </a>
                       </li>
                     )}
                     {flags.longTerm && (
                       <li>
-                        <button
-                          type="button"
-                          onClick={() => onPageJump('long-term-stays')}
+                        <a
+                          href="/long-term-stays"
+                          onClick={(e) => handleLinkClick(e, () => onPageJump('long-term-stays'))}
                           className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
                         >
                           Long-Term Accommodation
-                        </button>
+                        </a>
                       </li>
                     )}
                     {flags.transport && (
                       <li>
-                        <button
-                          type="button"
-                          onClick={() => onPageJump('rent-a-car')}
+                        <a
+                          href="/rent-a-car"
+                          onClick={(e) => handleLinkClick(e, () => onPageJump('rent-a-car'))}
                           className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
                         >
                           Transport Rentals
-                        </button>
+                        </a>
                       </li>
                     )}
                     {flags.wellness && (
                       <li>
-                        <button
-                          type="button"
-                          onClick={() => onPageJump('find-wellness')}
+                        <a
+                          href="/find-wellness"
+                          onClick={(e) => handleLinkClick(e, () => onPageJump('find-wellness'))}
                           className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
                         >
                           Wellness Retreats
-                        </button>
+                        </a>
                       </li>
                     )}
                     <li>
-                      <button
-                        type="button"
-                        onClick={() => onPageJump('book-flights')}
+                      <a
+                        href="/book-flights"
+                        onClick={(e) => handleLinkClick(e, () => onPageJump('book-flights'))}
                         className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
                       >
                         Book Flights
-                      </button>
+                      </a>
                     </li>
                   </>
                 )}
@@ -433,31 +433,31 @@ const Footer: React.FC<FooterProps> = ({
               </h3>
               <ul className="space-y-2 text-sm">
                 <li>
-                  <button
-                    type="button"
-                    onClick={onPrivacyPolicyClick}
+                  <a
+                    href="/privacy-policy"
+                    onClick={(e) => handleLinkClick(e, onPrivacyPolicyClick)}
                     className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
                   >
                     {t.footer.privacyPolicy}
-                  </button>
+                  </a>
                 </li>
                 <li>
-                  <button
-                    type="button"
-                    onClick={onDataProtectionClick}
+                  <a
+                    href="/data-protection"
+                    onClick={(e) => handleLinkClick(e, onDataProtectionClick)}
                     className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
                   >
                     Data Protection
-                  </button>
+                  </a>
                 </li>
                 <li>
-                  <button
-                    type="button"
-                    onClick={onPopiaClick}
+                  <a
+                    href="/popia"
+                    onClick={(e) => handleLinkClick(e, onPopiaClick)}
                     className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
                   >
                     POPIA Compliance
-                  </button>
+                  </a>
                 </li>
                 <li>
                   <button

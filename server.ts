@@ -5,8 +5,15 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { GoogleGenAI, LiveServerMessage, Modality, Type } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
+import { GoogleGenAI, type LiveServerMessage, Modality, Type } from '@google/genai';
+import {
+  buildPagePath,
+  buildSeoMetadataForRoute,
+  injectSeoMetadataIntoHtml,
+  PAGE_ROUTE_CONFIG,
+  resolveRouteFromLocation,
+  type AppPage,
+} from './lib/seoRouting.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,6 +50,7 @@ const __dirname = path.dirname(__filename);
     const hasSecretFlightGds = existingEnvKeys.some((k) =>
       /^(?:TRAVELOPRO_(?:HOTEL|CAR)_BASE_URL|FLIGHT_API|HOTEL_API|CAR_API)/i.test(k)
     );
+    const hasSecretOag = existingEnvKeys.some((k) => /^OAG_/i.test(k));
 
     const localEnvPath = path.join(__dirname, '.env.local');
     if (fs.existsSync(localEnvPath)) {
@@ -82,6 +90,7 @@ const __dirname = path.dirname(__filename);
         if (hasSecretAltAi && /^(?:AI_APIS?|AI_API_KEYS?|ALT_AI|GROQ|TOGETHER|AIML|DEEPSEEK|MISTRAL|AUTHENTICATION_KEY|AI_AUTH_KEY)/i.test(key)) continue;
         if (hasSecretVisa && /^VISA/i.test(key)) continue;
         if (hasSecretFlightGds && /^(?:TRAVELOPRO_(?:HOTEL|CAR)_BASE_URL|FLIGHT_API|HOTEL_API|CAR_API)/i.test(key)) continue;
+        if (hasSecretOag && /^OAG_/i.test(key)) continue;
         process.env[key] = val;
       }
     }
@@ -206,6 +215,16 @@ const openRouterKeyCursor = { idx: 0 };
 const openAiKeyCursor = { idx: 0 };
 const alternativeAiKeyCursor = { idx: 0 };
 const visaKeyCursor = { idx: 0 };
+const visaPavCredentialCursor = { idx: 0 };
+const visaPavUrlCursor = { idx: 0 };
+const visaDirectCredentialCursor = { idx: 0 };
+const visaDirectUrlCursor = { idx: 0 };
+const hotelV6UrlCursor = { idx: 0 };
+const carV1UrlCursor = { idx: 0 };
+const oagBaseUrlCursor = { idx: 0 };
+const oagFlightInfoKeyCursor = { idx: 0 };
+const oagConnectionsKeyCursor = { idx: 0 };
+const oagMasterDataKeyCursor = { idx: 0 };
 let flightTrackerRotationIdx = 0;
 let visaAdvisorRotationIdx = 0;
 let travelLanguagesRotationIdx = 0;
@@ -220,6 +239,11 @@ let alternativeAiRotationCount = 0;
 let flightGdsRotationCount = 0;
 let hotelV6RotationCount = 0;
 let carV1RotationCount = 0;
+let visaPavRotationCount = 0;
+let visaDirectRotationCount = 0;
+let oagFlightInfoRotationCount = 0;
+let oagConnectionsRotationCount = 0;
+let oagMasterDataRotationCount = 0;
 
 function isSafeHttpsUrl(rawUrl: string): boolean {
   try {
@@ -501,6 +525,193 @@ function getRapidApiKey(host?: string): string {
   const cursor = host === 'visa-requirement.p.rapidapi.com' ? visaKeyCursor : rapidKeyCursor;
   const candidates = getRotatedCandidates(`rapid:${host || 'shared'}`, getRapidApiKeys(host), cursor);
   return candidates[0] || '';
+}
+
+const DEFAULT_OAG_BASE_URL = 'https://api.oag.com';
+type OagProduct = 'flight-info' | 'connections' | 'master-data';
+const oagResponseCache = new Map<string, { expiresAt: number; value: { data: any; endpoint: string; poolSize: number } }>();
+
+function getOagBaseUrls(): string[] {
+  const configured = collectSecretKeyPool([/^OAG_(?:BASE_?)?URLS?(?:_.*)?$/i])
+    .filter((u) => isSafeHttpsUrl(u))
+    .map((u) => u.replace(/\/+$/, ''));
+  return configured.length > 0 ? configured : [DEFAULT_OAG_BASE_URL];
+}
+
+function getOagProductKeys(product: OagProduct): string[] {
+  const patterns: RegExp[] =
+    product === 'flight-info'
+      ? [/^OAG_FLIGHT_INFO(?:_API)?_KEYS?(?:_.*)?$/i, /^FLIGHT_INFO_API_KEYS?(?:_.*)?$/i]
+      : product === 'connections'
+      ? [
+          /^OAG_(?:FLIGHT_)?CONNECTIONS?(?:_API)?_KEYS?(?:_.*)?$/i,
+          /^FLIGHT_INFO_CONNECTIONS(?:_API)?_KEYS?(?:_.*)?$/i,
+        ]
+      : [
+          /^OAG_(?:FLIGHT_)?MASTER_DATA(?:_API)?_KEYS?(?:_.*)?$/i,
+          /^FLIGHT_INFO_MASTER_DATA(?:_API)?_KEYS?(?:_.*)?$/i,
+        ];
+  return collectSecretKeyPool(patterns, [/URL/i]).filter((t) => !/^https?:\/\//i.test(t));
+}
+
+async function callOagApi<T = any>(
+  product: OagProduct,
+  endpointPath: string,
+  queryParams: Record<string, string | number | undefined> = {},
+  options: { cacheKey?: string; cacheTtlMs?: number; method?: 'GET' | 'POST' | 'PUT'; body?: any } = {}
+): Promise<{ data: T; endpoint: string; poolSize: number }> {
+  const { cacheKey, cacheTtlMs = 0, method = 'GET', body } = options;
+  if (method === 'GET' && cacheKey && cacheTtlMs > 0) {
+    const cached = oagResponseCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value as { data: T; endpoint: string; poolSize: number };
+    }
+  }
+
+  const keys = getOagProductKeys(product);
+  if (keys.length === 0) {
+    const err: any = new Error(
+      `OAG ${product} subscription key is not configured on the server.`
+    );
+    err.status = 503;
+    throw err;
+  }
+
+  const cursor =
+    product === 'flight-info'
+      ? oagFlightInfoKeyCursor
+      : product === 'connections'
+      ? oagConnectionsKeyCursor
+      : oagMasterDataKeyCursor;
+
+  if (product === 'flight-info') oagFlightInfoRotationCount += 1;
+  else if (product === 'connections') oagConnectionsRotationCount += 1;
+  else oagMasterDataRotationCount += 1;
+
+  const baseUrls = getOagBaseUrls();
+  const candidateKeys = getRotatedCandidates(`oag:${product}:key`, keys, cursor);
+  const candidateUrls = getRotatedCandidates('oag:base-url', baseUrls, oagBaseUrlCursor);
+  const normalizedPath = endpointPath.replace(/^\/+/, '');
+  const attempts: Array<{ baseUrl: string; key: string }> = [];
+  const maxAttempts = Math.max(candidateKeys.length, candidateUrls.length);
+  for (let i = 0; i < maxAttempts; i += 1) {
+    attempts.push({
+      baseUrl: candidateUrls[i % candidateUrls.length],
+      key: candidateKeys[i % candidateKeys.length],
+    });
+  }
+
+  const hasBody = (method === 'POST' || method === 'PUT') && body !== undefined;
+  const serializedBody = hasBody ? JSON.stringify(body) : undefined;
+
+  let lastError: any = null;
+  for (let i = 0; i < attempts.length; i += 1) {
+    const { baseUrl, key } = attempts[i];
+    const urlObj = new URL(`${baseUrl}/${normalizedPath}`);
+    for (const [k, v] of Object.entries(queryParams)) {
+      if (v !== undefined && String(v).trim() !== '') {
+        urlObj.searchParams.set(k, String(v).trim());
+      }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 14_000);
+    try {
+      const upstream = await fetch(urlObj.toString(), {
+        method,
+        headers: {
+          'Subscription-Key': key,
+          Accept: 'application/json',
+          ...(serializedBody ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(serializedBody ? { body: serializedBody } : {}),
+        signal: controller.signal,
+      });
+
+      const rawText = await upstream.text();
+      let parsed: any = null;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        parsed = { rawText: rawText.slice(0, 400) };
+      }
+
+      if (!upstream.ok) {
+        const msg =
+          parsed?.message ||
+          parsed?.error?.message ||
+          parsed?.error ||
+          `OAG ${product} API returned HTTP ${upstream.status}.`;
+        if (
+          upstream.status === 400 &&
+          /free tier|limit/i.test(String(msg)) &&
+          Number(queryParams.Limit || 0) > 1
+        ) {
+          return callOagApi<T>(
+            product,
+            endpointPath,
+            { ...queryParams, Limit: 1 },
+            options
+          );
+        }
+        const err: any = new Error(msg);
+        err.status = upstream.status;
+        if (
+          (upstream.status === 401 ||
+            upstream.status === 403 ||
+            upstream.status === 429 ||
+            upstream.status >= 500) &&
+          i < attempts.length - 1
+        ) {
+          markKeyCooldown(
+            `oag:${product}:key`,
+            key,
+            upstream.status === 429 ? 60_000 : 180_000
+          );
+          if (upstream.status >= 500) {
+            markKeyCooldown('oag:base-url', baseUrl, 60_000);
+          }
+          lastError = err;
+          continue;
+        }
+        throw err;
+      }
+
+      const result = {
+        data: parsed as T,
+        endpoint: `${baseUrl}/${normalizedPath}`,
+        poolSize: keys.length,
+      };
+      if (cacheKey && cacheTtlMs > 0) {
+        if (oagResponseCache.size > 500) {
+          oagResponseCache.clear();
+        }
+        oagResponseCache.set(cacheKey, { expiresAt: Date.now() + cacheTtlMs, value: result });
+      }
+      return result;
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        markKeyCooldown('oag:base-url', baseUrl, 60_000);
+        const timeoutErr: any = new Error(`OAG ${product} API request timed out.`);
+        timeoutErr.status = 504;
+        lastError = timeoutErr;
+        if (i < attempts.length - 1) continue;
+        throw timeoutErr;
+      }
+      if (err?.status && err.status >= 400 && err.status < 500 && err.status !== 401 && err.status !== 403 && err.status !== 429) {
+        throw err;
+      }
+      lastError = err;
+      if (i < attempts.length - 1) {
+        markKeyCooldown(`oag:${product}:key`, key, 60_000);
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError || new Error(`OAG ${product} API temporarily unavailable.`);
 }
 
 interface RapidApiCacheEntry<T = any> {
@@ -2278,6 +2489,122 @@ SUMMARY: <2 factual sentences on current status, recent performance on this rout
     };
   };
 
+  const runOagFlightInfo = async () => {
+    const oagKeys = getOagProductKeys('flight-info');
+    if (oagKeys.length === 0) {
+      throw new Error('OAG Flight Info API key not configured.');
+    }
+    const flightParts = compactFlight.match(/^([A-Z0-9]{2,3})(\d{1,5})([A-Z]?)$/);
+    if (!flightParts) {
+      throw new Error(`Unable to split carrier code and number for "${cleanFlight}".`);
+    }
+    const carrierCode = flightParts[1].slice(0, 2);
+    const numericFlight = flightParts[2];
+
+    let data: any = null;
+    try {
+      const directRes = await callOagApi<any>(
+        'flight-info',
+        'flights',
+        {
+          IataCarrierCode: carrierCode,
+          FlightNumber: numericFlight,
+          DepartureDate: cleanDate,
+          Content: 'Status',
+          Limit: 10,
+        },
+        { cacheKey: `oag_flights:${carrierCode}${numericFlight}:${cleanDate}`, cacheTtlMs: 90_000 }
+      );
+      data = directRes.data;
+    } catch {
+      const instRes = await callOagApi<any>(
+        'flight-info',
+        'flight-instances/',
+        {
+          version: 'v2',
+          CarrierCode: carrierCode,
+          FlightNumber: numericFlight,
+          DepartureDateTime: cleanDate,
+          Content: 'Status,Seats',
+          CodeType: 'IATA,ICAO',
+          Limit: 10,
+        },
+        { cacheKey: `oag_flight:${carrierCode}${numericFlight}:${cleanDate}`, cacheTtlMs: 90_000 }
+      );
+      data = instRes.data;
+    }
+
+    const items = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
+    const entry = items[0];
+    if (!entry) {
+      throw new Error(`No OAG Flight Info records found for ${cleanFlight} on ${cleanDate}.`);
+    }
+
+    const depAirport =
+      entry?.departure?.airport?.iata ||
+      entry?.departure?.airport?.icao ||
+      entry?.departureAirport ||
+      'Origin';
+    const arrAirport =
+      entry?.arrival?.airport?.iata ||
+      entry?.arrival?.airport?.icao ||
+      entry?.arrivalAirport ||
+      'Destination';
+    const depScheduled =
+      entry?.departure?.passengerLocalTime?.scheduled ||
+      entry?.departure?.time?.local?.scheduled ||
+      entry?.departureDateTime ||
+      cleanDate;
+    const depRevised =
+      entry?.statusDetails?.[0]?.departure?.estimatedTime?.outGate?.local ||
+      entry?.statusDetails?.[0]?.departure?.actualTime?.outGate?.local ||
+      entry?.departure?.passengerLocalTime?.estimated ||
+      depScheduled;
+    const arrScheduled =
+      entry?.statusDetails?.[0]?.arrival?.estimatedTime?.inGate?.local ||
+      entry?.arrival?.passengerLocalTime?.scheduled ||
+      entry?.arrival?.time?.local?.scheduled ||
+      'See schedule';
+    const terminalGate =
+      [
+        entry?.departure?.terminal ? `Terminal ${entry.departure.terminal}` : '',
+        entry?.statusDetails?.[0]?.departure?.gate ? `Gate ${entry.statusDetails[0].departure.gate}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ') || 'Check Airport Monitor';
+    const airlineName = entry?.carrierCode?.iata || entry?.carrier?.iata || carrierCode;
+    const statusText =
+      entry?.statusDetails?.[0]?.flightState ||
+      entry?.status ||
+      'Scheduled';
+    const aircraftModel =
+      entry?.aircraftType?.iata ||
+      entry?.equipment?.aircraftCode?.iata ||
+      'Commercial Aircraft';
+    const summaryText = `OAG Flight Info reports ${airlineName} ${numericFlight} (${depAirport} -> ${arrAirport}) status "${statusText}" for ${cleanDate}. Scheduled departure ${depScheduled} (updated ${depRevised}), arrival ${arrScheduled}.`;
+
+    return {
+      flightNumber: cleanFlight,
+      date: cleanDate,
+      checkedAt: new Date().toISOString(),
+      providerUsed: 'OAG Flight Info API v2',
+      reportText: summaryText,
+      parsed: {
+        airline: airlineName,
+        route: `${depAirport} -> ${arrAirport}`,
+        status: statusText,
+        scheduledDeparture: String(depScheduled),
+        estimatedDeparture: String(depRevised),
+        scheduledArrival: String(arrScheduled),
+        gateTerminal: terminalGate,
+        aircraft: String(aircraftModel),
+        summary: summaryText,
+      },
+      sources: [{ title: 'OAG Flight Info API v2', uri: 'https://www.oag.com' }],
+    };
+  };
+
+  const hasOagFlightInfo = getOagProductKeys('flight-info').length > 0;
   const turnAeroFirst =
     preferredProvider === 'aerodatabox'
       ? true
@@ -2285,7 +2612,7 @@ SUMMARY: <2 factual sentences on current status, recent performance on this rout
       ? false
       : getRapidApiKeys('aerodatabox.p.rapidapi.com').length > 0 && flightTrackerRotationIdx++ % 2 === 0;
 
-  const order = turnAeroFirst
+  const baseOrder = turnAeroFirst
     ? [
         { name: 'AeroDataBox', fn: runAeroDataBox },
         { name: 'GeminiSearch', fn: runGeminiFlightGrounding },
@@ -2294,6 +2621,13 @@ SUMMARY: <2 factual sentences on current status, recent performance on this rout
         { name: 'GeminiSearch', fn: runGeminiFlightGrounding },
         { name: 'AeroDataBox', fn: runAeroDataBox },
       ];
+
+  const order =
+    preferredProvider === 'oag' || (hasOagFlightInfo && preferredProvider !== 'gemini' && preferredProvider !== 'aerodatabox')
+      ? [{ name: 'OAGFlightInfo', fn: runOagFlightInfo }, ...baseOrder]
+      : hasOagFlightInfo
+      ? [...baseOrder, { name: 'OAGFlightInfo', fn: runOagFlightInfo }]
+      : baseOrder;
 
   const internalErrors: string[] = [];
   for (const step of order) {
@@ -3070,6 +3404,37 @@ app.get('/api/travel/airports/search', async (req, res) => {
       }
     }
 
+    if (mappedAirports.length === 0 && getOagProductKeys('master-data').length > 0) {
+      try {
+        const isIataQuery = /^[A-Za-z]{3}$/.test(query);
+        const { data: oagLocRaw } = await callOagApi<any>(
+          'master-data',
+          'locations/',
+          {
+            version: 'v1',
+            ...(isIataQuery
+              ? { AirportCode: query.toUpperCase(), CodeType: 'IATA' }
+              : { CityCode: query.slice(0, 3).toUpperCase(), CodeType: 'IATA' }),
+            Limit: 1,
+          },
+          { cacheKey: `oag_loc:${query.toLowerCase()}`, cacheTtlMs: 3600_000 }
+        );
+        const oagList = Array.isArray(oagLocRaw?.data) ? oagLocRaw.data : Array.isArray(oagLocRaw) ? oagLocRaw : [];
+        mappedAirports = oagList
+          .map((item: any) => {
+            const code = String(item?.code?.iata || item?.iataCode || item?.iata || '').trim().toUpperCase();
+            const city = String(item?.place?.city?.name || item?.city?.name || item?.cityName || item?.name || '').trim();
+            const country = String(item?.place?.country?.name || item?.country?.name || item?.countryName || item?.place?.country?.code || 'International').trim();
+            const airport = String(item?.name || item?.airportName || `${city} Airport`).trim();
+            if (!code || code.length !== 3) return null;
+            return { code, city: city || airport, country, airport };
+          })
+          .filter(Boolean) as Array<{ code: string; city: string; country: string; airport: string }>;
+      } catch {
+        // Directory fallback merges below
+      }
+    }
+
     const seenCodes = new Set(mappedAirports.map((a) => a.code));
     const mergedAirports = [
       ...mappedAirports,
@@ -3174,6 +3539,295 @@ app.get('/api/travel/languages', async (req, res) => {
     providerUsed: 'AfriEstate Multilingual Pack (Fallback)',
     languages: FALLBACK_TRAVEL_LANGUAGES,
   });
+});
+
+// 5b-6a. OAG Aviation APIs (Flight Info v2, Flight Info Connections, Master Data Locations & Carriers)
+app.get('/api/travel/oag/status', (_req, res) => {
+  const flightInfoKeys = getOagProductKeys('flight-info');
+  const connectionsKeys = getOagProductKeys('connections');
+  const masterDataKeys = getOagProductKeys('master-data');
+  const baseUrls = getOagBaseUrls();
+  let host = 'api.oag.com';
+  try {
+    host = new URL(baseUrls[0]).hostname;
+  } catch {
+    // ignore
+  }
+  res.json({
+    baseUrlHost: host,
+    baseUrlPoolSize: baseUrls.length,
+    flightInfoConfigured: flightInfoKeys.length > 0,
+    flightInfoPoolSize: flightInfoKeys.length,
+    connectionsConfigured: connectionsKeys.length > 0,
+    connectionsPoolSize: connectionsKeys.length,
+    masterDataConfigured: masterDataKeys.length > 0,
+    masterDataPoolSize: masterDataKeys.length,
+    rotationCounters: {
+      flightInfo: oagFlightInfoRotationCount,
+      connections: oagConnectionsRotationCount,
+      masterData: oagMasterDataRotationCount,
+    },
+    checkedAt: new Date().toISOString(),
+  });
+});
+
+app.get('/api/travel/oag/flights', async (req, res) => {
+  try {
+    const carrier =
+      typeof req.query.iataCarrierCode === 'string'
+        ? req.query.iataCarrierCode.trim().toUpperCase().slice(0, 6)
+        : typeof req.query.carrierCode === 'string'
+        ? req.query.carrierCode.trim().toUpperCase().slice(0, 6)
+        : '';
+    const flightNum =
+      typeof req.query.flightNumber === 'string' ? req.query.flightNumber.trim().toUpperCase().slice(0, 8) : '';
+    const depDate =
+      typeof req.query.departureDate === 'string' && req.query.departureDate.trim()
+        ? req.query.departureDate.trim().slice(0, 32)
+        : new Date().toISOString().split('T')[0];
+    const content =
+      typeof req.query.content === 'string' && req.query.content.trim()
+        ? req.query.content.trim().slice(0, 40)
+        : 'Status';
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 10) || 10));
+
+    if (!carrier || !flightNum) {
+      return res.status(400).json({
+        error: 'Both iataCarrierCode and flightNumber are required for OAG /flights lookup.',
+      });
+    }
+
+    const { data, endpoint } = await callOagApi<any>('flight-info', 'flights', {
+      IataCarrierCode: carrier,
+      FlightNumber: flightNum,
+      DepartureDate: depDate,
+      Content: content,
+      Limit: limit,
+    });
+
+    res.json({
+      ok: true,
+      endpoint,
+      data,
+    });
+  } catch (err: any) {
+    res.status(err?.status || 502).json({
+      ok: false,
+      error: err?.message || 'OAG /flights lookup failed.',
+    });
+  }
+});
+
+app.get('/api/travel/oag/flight-instances', async (req, res) => {
+  try {
+    const dep = typeof req.query.departureAirport === 'string' ? req.query.departureAirport.trim().toUpperCase().slice(0, 12) : '';
+    const arr = typeof req.query.arrivalAirport === 'string' ? req.query.arrivalAirport.trim().toUpperCase().slice(0, 12) : '';
+    const carrier = typeof req.query.carrierCode === 'string' ? req.query.carrierCode.trim().toUpperCase().slice(0, 12) : '';
+    const flightNum = typeof req.query.flightNumber === 'string' ? req.query.flightNumber.trim().toUpperCase().slice(0, 8) : '';
+    const depDate =
+      typeof req.query.departureDate === 'string' && req.query.departureDate.trim()
+        ? req.query.departureDate.trim().slice(0, 32)
+        : new Date().toISOString().split('T')[0];
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 10) || 10));
+
+    const { data, endpoint } = await callOagApi<any>('flight-info', 'flight-instances/', {
+      version: 'v2',
+      ...(dep ? { DepartureAirport: dep } : {}),
+      ...(arr ? { ArrivalAirport: arr } : {}),
+      ...(carrier ? { CarrierCode: carrier } : {}),
+      ...(flightNum ? { FlightNumber: flightNum } : {}),
+      DepartureDateTime: depDate,
+      CodeType: 'IATA,ICAO',
+      Content: 'Status,Seats',
+      Limit: limit,
+    });
+
+    res.json({
+      ok: true,
+      endpoint,
+      data,
+    });
+  } catch (err: any) {
+    res.status(err?.status || 502).json({
+      ok: false,
+      error: err?.message || 'OAG Flight Info lookup failed.',
+    });
+  }
+});
+
+app.get('/api/travel/oag/connections', async (req, res) => {
+  try {
+    const dep = typeof req.query.departureAirport === 'string' ? req.query.departureAirport.trim().toUpperCase().slice(0, 12) : '';
+    const arr = typeof req.query.arrivalAirport === 'string' ? req.query.arrivalAirport.trim().toUpperCase().slice(0, 12) : '';
+    const depDate =
+      typeof req.query.departureDate === 'string' && req.query.departureDate.trim()
+        ? req.query.departureDate.trim().slice(0, 32)
+        : new Date().toISOString().split('T')[0];
+    const carrier = typeof req.query.carrierCode === 'string' ? req.query.carrierCode.trim().toUpperCase().slice(0, 12) : '';
+    const limit = Math.min(30, Math.max(1, Number(req.query.limit ?? 10) || 10));
+
+    const baseQuery = {
+      ...(dep ? { DepartureAirport: dep } : {}),
+      ...(arr ? { ArrivalAirport: arr } : {}),
+      DepartureDate: depDate,
+      ...(carrier ? { CarrierCode: carrier } : {}),
+      Limit: limit,
+    };
+
+    const candidates = [
+      { path: 'flight-connections/', version: 'v1' },
+      { path: 'flight-connections/', version: 'v2' },
+      { path: 'flight-connections', version: 'v1' },
+    ];
+    let lastErr: any = null;
+    for (const candidate of candidates) {
+      try {
+        const { data, endpoint } = await callOagApi<any>('connections', candidate.path, {
+          version: candidate.version,
+          ...baseQuery,
+        });
+        return res.json({ ok: true, endpoint, data });
+      } catch (err: any) {
+        lastErr = err;
+        if (err?.status !== 404) throw err;
+      }
+    }
+    throw lastErr || new Error('OAG Flight Connections endpoint not found.');
+  } catch (err: any) {
+    res.status(err?.status || 502).json({
+      ok: false,
+      error: err?.message || 'OAG Flight Connections lookup failed.',
+    });
+  }
+});
+
+app.get('/api/travel/oag/master-data/locations', async (req, res) => {
+  try {
+    const iata = typeof req.query.iataCode === 'string' ? req.query.iataCode.trim().toUpperCase().slice(0, 12) : '';
+    const icao = typeof req.query.icaoCode === 'string' ? req.query.icaoCode.trim().toUpperCase().slice(0, 12) : '';
+    const country = typeof req.query.countryCode === 'string' ? req.query.countryCode.trim().toUpperCase().slice(0, 4) : '';
+    const query = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 50) : '';
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 1) || 1));
+
+    const inferredIata = !iata && /^[A-Za-z]{3}$/.test(query) ? query.toUpperCase() : iata;
+    const inferredIcao = !icao && /^[A-Za-z]{4}$/.test(query) ? query.toUpperCase() : icao;
+    const airportCode = inferredIata || inferredIcao;
+    const codeType = inferredIata ? 'IATA' : inferredIcao ? 'ICAO' : undefined;
+
+    const { data, endpoint } = await callOagApi<any>('master-data', 'locations/', {
+      version: 'v1',
+      ...(codeType ? { CodeType: codeType } : {}),
+      ...(airportCode ? { AirportCode: airportCode } : {}),
+      ...(country ? { CountryCode: country } : {}),
+      ...(!airportCode && !country && query ? { CityCode: query.slice(0, 3).toUpperCase() } : {}),
+      Limit: limit,
+    });
+    res.json({ ok: true, endpoint, data });
+  } catch (err: any) {
+    res.status(err?.status || 502).json({
+      ok: false,
+      error: err?.message || 'OAG Master Data locations lookup failed.',
+    });
+  }
+});
+
+app.get('/api/travel/oag/master-data/carriers', async (req, res) => {
+  try {
+    const iata = typeof req.query.iataCode === 'string' ? req.query.iataCode.trim().toUpperCase().slice(0, 6) : '';
+    const icao = typeof req.query.icaoCode === 'string' ? req.query.icaoCode.trim().toUpperCase().slice(0, 6) : '';
+    const country = typeof req.query.countryCode === 'string' ? req.query.countryCode.trim().toUpperCase().slice(0, 4) : '';
+    const query = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 50) : '';
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 1) || 1));
+
+    const inferredIata = !iata && /^[A-Za-z0-9]{2}$/.test(query) ? query.toUpperCase() : iata;
+    const inferredIcao = !icao && /^[A-Za-z]{3}$/.test(query) ? query.toUpperCase() : icao;
+    const carrierCode = inferredIata || inferredIcao;
+    const codeType = inferredIata ? 'IATA' : inferredIcao ? 'ICAO' : undefined;
+
+    const { data, endpoint } = await callOagApi<any>('master-data', 'carriers/', {
+      version: 'v1',
+      ...(codeType ? { CodeType: codeType } : {}),
+      ...(carrierCode ? { CarrierCode: carrierCode } : {}),
+      ...(country ? { CountryCode: country } : {}),
+      ...(!carrierCode && query ? { CarrierName: query.toUpperCase() } : {}),
+      Limit: limit,
+    });
+    res.json({ ok: true, endpoint, data });
+  } catch (err: any) {
+    res.status(err?.status || 502).json({
+      ok: false,
+      error: err?.message || 'OAG Master Data carriers lookup failed.',
+    });
+  }
+});
+
+app.get('/api/travel/oag/master-data/equipment', async (req, res) => {
+  try {
+    const iata = typeof req.query.iataCode === 'string' ? req.query.iataCode.trim().toUpperCase().slice(0, 6) : '';
+    const icao = typeof req.query.icaoCode === 'string' ? req.query.icaoCode.trim().toUpperCase().slice(0, 6) : '';
+    const query = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 40) : '';
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 1) || 1));
+
+    const aircraftCode = iata || icao || (query && /^[A-Za-z0-9]{2,4}$/.test(query) ? query.toUpperCase() : '');
+    const codeType = iata || (aircraftCode && aircraftCode.length <= 3) ? 'IATA' : icao || aircraftCode.length === 4 ? 'ICAO' : undefined;
+
+    const { data, endpoint } = await callOagApi<any>('master-data', 'equipment/', {
+      version: 'v1',
+      ...(codeType ? { CodeType: codeType } : {}),
+      ...(aircraftCode ? { AircraftCode: aircraftCode } : {}),
+      Limit: limit,
+    });
+    res.json({ ok: true, endpoint, data });
+  } catch (err: any) {
+    res.status(err?.status || 502).json({
+      ok: false,
+      error: err?.message || 'OAG Master Data equipment lookup failed.',
+    });
+  }
+});
+
+const OAG_ACCOUNT_ID_REGEX = /^[A-Za-z0-9._-]{2,80}$/;
+
+app.get('/api/travel/oag/alerts/profile/:accountId', async (req, res) => {
+  try {
+    const accountId = String(req.params.accountId || '').trim();
+    if (!OAG_ACCOUNT_ID_REGEX.test(accountId)) {
+      return res.status(400).json({ error: 'Invalid OAG alerts profile accountId.' });
+    }
+    const { data, endpoint } = await callOagApi<any>(
+      'flight-info',
+      `flight-info-alerts/profile/${encodeURIComponent(accountId)}`,
+      { version: 'v1' }
+    );
+    res.json({ ok: true, endpoint, data });
+  } catch (err: any) {
+    res.status(err?.status || 502).json({
+      ok: false,
+      error: err?.message || 'OAG Flight Info Alerts profile lookup failed.',
+    });
+  }
+});
+
+app.post('/api/travel/oag/alerts/profile/:accountId', async (req, res) => {
+  try {
+    const accountId = String(req.params.accountId || '').trim();
+    if (!OAG_ACCOUNT_ID_REGEX.test(accountId)) {
+      return res.status(400).json({ error: 'Invalid OAG alerts profile accountId.' });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { data, endpoint } = await callOagApi<any>(
+      'flight-info',
+      `flight-info-alerts/profile/${encodeURIComponent(accountId)}`,
+      { version: 'v1' },
+      { method: 'PUT', body }
+    );
+    res.json({ ok: true, endpoint, data });
+  } catch (err: any) {
+    res.status(err?.status || 502).json({
+      ok: false,
+      error: err?.message || 'OAG Flight Info Alerts profile update failed.',
+    });
+  }
 });
 
 // 5b-6b. Travelopro / Flight GDS REST API Proxy (Search, Revalidate, Book, Ticket, Cancel & Post-Ticketing)
@@ -3468,78 +4122,99 @@ async function callTraveloproHotelV6(
   }
 
   const hotelBaseUrls = getHotelV6BaseUrls();
-  const baseUrl = hotelBaseUrls[0].replace(/\/+$/, '');
-  const urlObj = new URL(`${baseUrl}/${endpointPath.replace(/^\/+/, '')}`);
-  for (const [k, v] of Object.entries(query)) {
-    if (v !== undefined && k !== 'user_id' && k !== 'user_password' && k !== 'access' && k !== 'ip_address') {
-      urlObj.searchParams.set(k, String(v));
+  const candidateBaseUrls = getRotatedCandidates('hotel-v6-url', hotelBaseUrls, hotelV6UrlCursor);
+  let lastError: any = null;
+
+  for (let i = 0; i < candidateBaseUrls.length; i += 1) {
+    const rawBaseUrl = candidateBaseUrls[i];
+    const baseUrl = rawBaseUrl.replace(/\/+$/, '');
+    const urlObj = new URL(`${baseUrl}/${endpointPath.replace(/^\/+/, '')}`);
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && k !== 'user_id' && k !== 'user_password' && k !== 'access' && k !== 'ip_address') {
+        urlObj.searchParams.set(k, String(v));
+      }
     }
-  }
-  if (injectAuth === 'query') {
-    urlObj.searchParams.set('user_id', String(user_id));
-    urlObj.searchParams.set('user_password', String(user_password));
-    urlObj.searchParams.set('ip_address', String(ip_address || TRAVELOPRO_DEFAULT_IP));
-    urlObj.searchParams.set('access', String(access || TRAVELOPRO_DEFAULT_ACCESS));
-  }
+    if (injectAuth === 'query') {
+      urlObj.searchParams.set('user_id', String(user_id));
+      urlObj.searchParams.set('user_password', String(user_password));
+      urlObj.searchParams.set('ip_address', String(ip_address || TRAVELOPRO_DEFAULT_IP));
+      urlObj.searchParams.set('access', String(access || TRAVELOPRO_DEFAULT_ACCESS));
+    }
 
-  const requestPayload =
-    method === 'POST'
-      ? injectAuth === 'body'
-        ? {
-            user_id: String(user_id),
-            user_password: String(user_password),
-            access: String(access || TRAVELOPRO_DEFAULT_ACCESS),
-            ip_address: String(ip_address || TRAVELOPRO_DEFAULT_IP),
-            ...cleanBody,
-          }
-        : cleanBody
-      : undefined;
+    const requestPayload =
+      method === 'POST'
+        ? injectAuth === 'body'
+          ? {
+              user_id: String(user_id),
+              user_password: String(user_password),
+              access: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+              ip_address: String(ip_address || TRAVELOPRO_DEFAULT_IP),
+              ...cleanBody,
+            }
+          : cleanBody
+        : undefined;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
-  try {
-    const upstream = await fetch(urlObj.toString(), {
-      method,
-      headers: {
-        ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
-        Accept: 'application/json',
-      },
-      ...(requestPayload !== undefined ? { body: JSON.stringify(requestPayload) } : {}),
-      signal: controller.signal,
-    });
-
-    const rawText = await upstream.text();
-    let parsed: any = null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
     try {
-      parsed = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      parsed = { rawText: rawText.slice(0, 500) };
-    }
+      const upstream = await fetch(urlObj.toString(), {
+        method,
+        headers: {
+          ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+          Accept: 'application/json',
+        },
+        ...(requestPayload !== undefined ? { body: JSON.stringify(requestPayload) } : {}),
+        signal: controller.signal,
+      });
 
-    if (!upstream.ok) {
-      const msg =
-        parsed?.status?.error ||
-        parsed?.error ||
-        parsed?.message ||
-        `Hotel API v6 returned HTTP ${upstream.status}.`;
-      const err: any = new Error(msg);
-      err.status = upstream.status;
-      throw err;
-    }
+      const rawText = await upstream.text();
+      let parsed: any = null;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        parsed = { rawText: rawText.slice(0, 500) };
+      }
 
-    return {
-      data: parsed,
-      poolSize: hotelBaseUrls.length,
-      accessMode: String(access || TRAVELOPRO_DEFAULT_ACCESS),
-      endpoint: endpointPath,
-    };
-  } catch (err: any) {
-    const outErr: any = new Error(err?.message || 'Hotel API v6 upstream temporarily unavailable.');
-    outErr.status = err?.status || 502;
-    throw outErr;
-  } finally {
-    clearTimeout(timer);
+      if (!upstream.ok) {
+        const msg =
+          parsed?.status?.error ||
+          parsed?.error ||
+          parsed?.message ||
+          `Hotel API v6 returned HTTP ${upstream.status}.`;
+        const err: any = new Error(msg);
+        err.status = upstream.status;
+        if (
+          (upstream.status === 401 || upstream.status === 403 || upstream.status === 429 || upstream.status >= 500) &&
+          i < candidateBaseUrls.length - 1
+        ) {
+          markKeyCooldown('hotel-v6-url', rawBaseUrl, upstream.status === 429 ? 60_000 : 120_000);
+          lastError = err;
+          continue;
+        }
+        throw err;
+      }
+
+      return {
+        data: parsed,
+        poolSize: hotelBaseUrls.length,
+        accessMode: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+        endpoint: endpointPath,
+      };
+    } catch (err: any) {
+      const outErr: any = new Error(err?.message || 'Hotel API v6 upstream temporarily unavailable.');
+      outErr.status = err?.status || 502;
+      lastError = outErr;
+      const shouldRetry = !err?.status || err.status === 429 || err.status >= 500;
+      if (shouldRetry && i < candidateBaseUrls.length - 1) {
+        markKeyCooldown('hotel-v6-url', rawBaseUrl, err?.status === 429 ? 60_000 : 120_000);
+        continue;
+      }
+      throw outErr;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw lastError || new Error('Hotel API v6 upstream temporarily unavailable.');
 }
 
 app.get('/api/travel/hotel-v6/status', (_req, res) => {
@@ -3856,63 +4531,84 @@ async function callTraveloproCarV1(
   }
 
   const carBaseUrls = getCarV1BaseUrls();
-  const baseUrl = carBaseUrls[0].replace(/\/+$/, '');
-  const targetUrl = `${baseUrl}/${endpointPath.replace(/^\/+/, '')}`;
-  const payload = injectAuth
-    ? {
-        user_id: String(user_id),
-        user_password: String(user_password),
-        access: String(access || TRAVELOPRO_DEFAULT_ACCESS),
-        ip_address: String(ip_address || TRAVELOPRO_DEFAULT_IP),
-        ...cleanBody,
-      }
-    : cleanBody;
+  const candidateBaseUrls = getRotatedCandidates('car-v1-url', carBaseUrls, carV1UrlCursor);
+  let lastError: any = null;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
-  try {
-    const upstream = await fetch(targetUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
+  for (let i = 0; i < candidateBaseUrls.length; i += 1) {
+    const rawBaseUrl = candidateBaseUrls[i];
+    const baseUrl = rawBaseUrl.replace(/\/+$/, '');
+    const targetUrl = `${baseUrl}/${endpointPath.replace(/^\/+/, '')}`;
+    const payload = injectAuth
+      ? {
+          user_id: String(user_id),
+          user_password: String(user_password),
+          access: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+          ip_address: String(ip_address || TRAVELOPRO_DEFAULT_IP),
+          ...cleanBody,
+        }
+      : cleanBody;
 
-    const rawText = await upstream.text();
-    let parsed: any = null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
     try {
-      parsed = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      parsed = { rawText: rawText.slice(0, 500) };
-    }
+      const upstream = await fetch(targetUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
 
-    if (!upstream.ok) {
-      const msg =
-        parsed?.status?.error ||
-        parsed?.error ||
-        parsed?.message ||
-        `Car API v1 returned HTTP ${upstream.status}.`;
-      const err: any = new Error(msg);
-      err.status = upstream.status;
-      throw err;
-    }
+      const rawText = await upstream.text();
+      let parsed: any = null;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        parsed = { rawText: rawText.slice(0, 500) };
+      }
 
-    return {
-      data: parsed,
-      poolSize: carBaseUrls.length,
-      accessMode: String(access || TRAVELOPRO_DEFAULT_ACCESS),
-      endpoint: endpointPath,
-    };
-  } catch (err: any) {
-    const outErr: any = new Error(err?.message || 'Car API v1 upstream temporarily unavailable.');
-    outErr.status = err?.status || 502;
-    throw outErr;
-  } finally {
-    clearTimeout(timer);
+      if (!upstream.ok) {
+        const msg =
+          parsed?.status?.error ||
+          parsed?.error ||
+          parsed?.message ||
+          `Car API v1 returned HTTP ${upstream.status}.`;
+        const err: any = new Error(msg);
+        err.status = upstream.status;
+        if (
+          (upstream.status === 401 || upstream.status === 403 || upstream.status === 429 || upstream.status >= 500) &&
+          i < candidateBaseUrls.length - 1
+        ) {
+          markKeyCooldown('car-v1-url', rawBaseUrl, upstream.status === 429 ? 60_000 : 120_000);
+          lastError = err;
+          continue;
+        }
+        throw err;
+      }
+
+      return {
+        data: parsed,
+        poolSize: carBaseUrls.length,
+        accessMode: String(access || TRAVELOPRO_DEFAULT_ACCESS),
+        endpoint: endpointPath,
+      };
+    } catch (err: any) {
+      const outErr: any = new Error(err?.message || 'Car API v1 upstream temporarily unavailable.');
+      outErr.status = err?.status || 502;
+      lastError = outErr;
+      const shouldRetry = !err?.status || err.status === 429 || err.status >= 500;
+      if (shouldRetry && i < candidateBaseUrls.length - 1) {
+        markKeyCooldown('car-v1-url', rawBaseUrl, err?.status === 429 ? 60_000 : 120_000);
+        continue;
+      }
+      throw outErr;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw lastError || new Error('Car API v1 upstream temporarily unavailable.');
 }
 
 app.get('/api/travel/car-v1/status', (_req, res) => {
@@ -4261,6 +4957,16 @@ function buildRotationStatusPayload() {
   const openAiKeys = getOpenAiApiKeys();
   const alternativeAiKeys = getAlternativeAiApiKeys();
   const aiAuthKeys = getAiGatewayAuthKeys();
+  const hotelV6Urls = getHotelV6BaseUrls();
+  const carV1Urls = getCarV1BaseUrls();
+  const visaPavCfg = getVisaPavConfig();
+  const visaDirectCfg = getVisaDirectConfig();
+  const visaDeveloperIds = getVisaDeveloperUserIds();
+  const visaGatewayUrls = getVisaGatewayUrls();
+  const oagFlightInfoKeys = getOagProductKeys('flight-info');
+  const oagConnectionsKeys = getOagProductKeys('connections');
+  const oagMasterDataKeys = getOagProductKeys('master-data');
+  const oagBaseUrls = getOagBaseUrls();
   return {
     liveFeedsConfigured: getRapidApiKeys().length > 0,
     feedAppConfigured: collectSecretKeyPool([/^(?:X_)?RAPID_?API_APP_IDS?(?:_.*)?$/i]).length > 0,
@@ -4281,6 +4987,21 @@ function buildRotationStatusPayload() {
     meetingBaasKeyPoolSize: meetingBaasKeys.length,
     pwPushUrlPoolSize: pwPushUrls.length,
     flightGdsPoolSize: 0,
+    hotelV6UrlPoolSize: hotelV6Urls.length,
+    carV1UrlPoolSize: carV1Urls.length,
+    visaDirectApiKeyPoolSize: visaDirectCfg.apiKeyPoolSize,
+    visaDirectSecretPoolSize: visaDirectCfg.sharedSecretPoolSize,
+    visaDirectUrlPoolSize: visaDirectCfg.urlPoolSize,
+    visaDirectCredentialPoolSize: visaDirectCfg.pairPoolSize,
+    visaPavSecretPoolSize: visaPavCfg.sharedSecretPoolSize,
+    visaPavUrlPoolSize: visaPavCfg.urlPoolSize,
+    visaPavCredentialPoolSize: visaPavCfg.pairPoolSize,
+    visaDeveloperIdPoolSize: visaDeveloperIds.length,
+    visaGatewayUrlPoolSize: visaGatewayUrls.length,
+    oagFlightInfoKeyPoolSize: oagFlightInfoKeys.length,
+    oagConnectionsKeyPoolSize: oagConnectionsKeys.length,
+    oagMasterDataKeyPoolSize: oagMasterDataKeys.length,
+    oagBaseUrlPoolSize: oagBaseUrls.length,
     aiConfigured: hasAnyTextAiConfigured(),
     geminiConfigured: getGeminiApiKeys().length > 0,
     openAiConfigured: openAiKeys.length > 0,
@@ -4294,6 +5015,13 @@ function buildRotationStatusPayload() {
     meetingBaasConfigured: meetingBaasKeys.length > 0,
     pwPushConfigured: pwPushUrls.length > 0,
     flightGdsConfigured: false,
+    hotelV6Configured: hotelV6Urls.length > 0,
+    carV1Configured: carV1Urls.length > 0,
+    visaPavConfigured: visaPavCfg.liveConfigured,
+    visaDirectConfigured: visaDirectCfg.liveConfigured,
+    oagFlightInfoConfigured: oagFlightInfoKeys.length > 0,
+    oagConnectionsConfigured: oagConnectionsKeys.length > 0,
+    oagMasterDataConfigured: oagMasterDataKeys.length > 0,
     rotationCounters: {
       flightTracker: flightTrackerRotationIdx,
       visaAdvisor: visaAdvisorRotationIdx,
@@ -4309,6 +5037,11 @@ function buildRotationStatusPayload() {
       flightGds: flightGdsRotationCount,
       hotelV6: hotelV6RotationCount,
       carV1: carV1RotationCount,
+      visaPav: visaPavRotationCount,
+      visaDirect: visaDirectRotationCount,
+      oagFlightInfo: oagFlightInfoRotationCount,
+      oagConnections: oagConnectionsRotationCount,
+      oagMasterData: oagMasterDataRotationCount,
     },
     channels: Array.from(rapidHostHealth.values()).map((h, idx) => ({
       channel: `feed-${idx + 1}`,
@@ -4316,6 +5049,44 @@ function buildRotationStatusPayload() {
       lastStatus: h.lastStatus,
       lastCheckedAt: h.lastCheckedAt,
     })),
+    visaChannels: [
+      ...visaPavCfg.credentialPairs.map((pair, idx) => ({
+        channel: `visa-pav-cred-${idx + 1}`,
+        state: isKeyCoolingDown('visa-pav-cred', pair.pairId) ? 'cooldown' : 'ready',
+      })),
+      ...visaDirectCfg.credentialPairs.map((pair, idx) => ({
+        channel: `visa-direct-cred-${idx + 1}`,
+        state: isKeyCoolingDown('visa-direct-cred', pair.pairId) ? 'cooldown' : 'ready',
+      })),
+    ],
+    traveloproChannels: [
+      ...hotelV6Urls.map((url, idx) => {
+        let hostLabel = 'travelnext.works';
+        try {
+          hostLabel = new URL(url).hostname;
+        } catch {
+          // ignore
+        }
+        return {
+          channel: `hotel-v6-${idx + 1}`,
+          host: hostLabel,
+          state: isKeyCoolingDown('hotel-v6-url', url) ? 'cooldown' : 'ready',
+        };
+      }),
+      ...carV1Urls.map((url, idx) => {
+        let hostLabel = 'travelnext.works';
+        try {
+          hostLabel = new URL(url).hostname;
+        } catch {
+          // ignore
+        }
+        return {
+          channel: `car-v1-${idx + 1}`,
+          host: hostLabel,
+          state: isKeyCoolingDown('car-v1-url', url) ? 'cooldown' : 'ready',
+        };
+      }),
+    ],
     rpcChannels: rpcEndpoints.map((url, idx) => {
       let hostLabel = 'rpc-endpoint';
       try {
@@ -4933,32 +5704,154 @@ function maskBankIdentifier(value: string, visiblePrefix = 4, visibleSuffix = 4)
 }
 
 const DEFAULT_VISA_PAV_URL = 'https://sandbox.api.visa.com/pav/v1/cardvalidation';
+const DEFAULT_VISA_DIRECT_BASE_URL = 'https://sandbox.api.visa.com';
+
+interface VisaCredentialPair {
+  pairId: string;
+  apiKey: string;
+  sharedSecret: string;
+}
+
+function getVisaDeveloperUserIds(): string[] {
+  return collectSecretKeyPool([/^VISA_DEVELOPER_USER_IDS?(?:_.*)?$/i]).filter(
+    (token) => !/^https?:\/\//i.test(token)
+  );
+}
+
+function getVisaGatewayUrls(): string[] {
+  return collectSecretKeyPool([/^VISA_GATEWAY_URLS?(?:_.*)?$/i]).filter((u) => isSafeHttpsUrl(u));
+}
+
+function collectNumberedEnvValues(patterns: RegExp[], excludePatterns: RegExp[] = []): Map<string, string[]> {
+  const bySuffix = new Map<string, string[]>();
+  const matchingNames = Object.keys(process.env)
+    .filter((envName) => {
+      if (excludePatterns.some((rx) => rx.test(envName))) return false;
+      return patterns.some((rx) => rx.test(envName));
+    })
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+  for (const envName of matchingNames) {
+    const suffixMatch = envName.match(/_(\d+|PRIMARY|SECONDARY|BACKUP)$/i);
+    const suffix = suffixMatch ? suffixMatch[1].toUpperCase() : 'DEFAULT';
+    const tokens = parseSecretKeyList(process.env[envName]).filter((token) => !/^https?:\/\//i.test(token));
+    if (tokens.length > 0) {
+      const existing = bySuffix.get(suffix) || [];
+      for (const token of tokens) {
+        if (!existing.includes(token)) existing.push(token);
+      }
+      bySuffix.set(suffix, existing);
+    }
+  }
+  return bySuffix;
+}
+
+function buildVisaCredentialPairs(scope: 'pav' | 'direct'): {
+  credentialPairs: VisaCredentialPair[];
+  apiKeyPoolSize: number;
+  sharedSecretPoolSize: number;
+} {
+  const keyPatterns =
+    scope === 'pav'
+      ? [/^VISA_PAV(?:_API)?_KEYS?(?:_.*)?$/i, /^VISA_DIRECT(?:_API)?_KEYS?(?:_.*)?$/i]
+      : [/^VISA_DIRECT(?:_API)?_KEYS?(?:_.*)?$/i, /^VISA_PAV(?:_API)?_KEYS?(?:_.*)?$/i];
+
+  const secretPatterns =
+    scope === 'pav'
+      ? [/^VISA_PAV_(?:SHARED_)?SECRETS?(?:_.*)?$/i, /^VISA_(?:DIRECT_)?(?:SHARED_)?SECRETS?(?:_.*)?$/i]
+      : [/^VISA_(?:DIRECT_)?(?:SHARED_)?SECRETS?(?:_.*)?$/i, /^VISA_PAV_(?:SHARED_)?SECRETS?(?:_.*)?$/i];
+
+  const allKeys = collectSecretKeyPool(keyPatterns, [/URL/i, /SECRET/i, /USER_ID/i, /PASSWORD/i]).filter(
+    (token) => !/^https?:\/\//i.test(token)
+  );
+  const allSecrets = collectSecretKeyPool(secretPatterns, [/URL/i, /USER_ID/i, /PASSWORD/i]).filter(
+    (token) => !/^https?:\/\//i.test(token)
+  );
+
+  if (allKeys.length === 0 || allSecrets.length === 0) {
+    return {
+      credentialPairs: [],
+      apiKeyPoolSize: allKeys.length,
+      sharedSecretPoolSize: allSecrets.length,
+    };
+  }
+
+  const keyedMap = collectNumberedEnvValues(keyPatterns, [/URL/i, /SECRET/i, /USER_ID/i, /PASSWORD/i]);
+  const secretMap = collectNumberedEnvValues(secretPatterns, [/URL/i, /USER_ID/i, /PASSWORD/i]);
+  const pairs: VisaCredentialPair[] = [];
+  const seenPairs = new Set<string>();
+
+  const pushPair = (apiKey: string, sharedSecret: string) => {
+    const pairId = `${apiKey}::${sharedSecret}`;
+    if (!seenPairs.has(pairId)) {
+      seenPairs.add(pairId);
+      pairs.push({ pairId, apiKey, sharedSecret });
+    }
+  };
+
+  // First match identically suffixed *_1, *_2, *_PRIMARY, etc.
+  for (const [suffix, keysForSuffix] of keyedMap.entries()) {
+    const secretsForSuffix = secretMap.get(suffix);
+    if (secretsForSuffix && secretsForSuffix.length > 0) {
+      keysForSuffix.forEach((k, idx) => {
+        pushPair(k, secretsForSuffix[idx] || secretsForSuffix[0]);
+      });
+    }
+  }
+
+  // Fallback index-aligned pairing across comma-separated lists or shared secret pools
+  const maxLen = Math.max(allKeys.length, allSecrets.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const apiKey = allKeys[i % allKeys.length];
+    const sharedSecret = allSecrets[i % allSecrets.length];
+    pushPair(apiKey, sharedSecret);
+  }
+
+  return {
+    credentialPairs: pairs,
+    apiKeyPoolSize: allKeys.length,
+    sharedSecretPoolSize: allSecrets.length,
+  };
+}
+
+function rotateVisaCredentialPairs(
+  scope: string,
+  pairs: VisaCredentialPair[],
+  cursor: { idx: number }
+): VisaCredentialPair[] {
+  if (pairs.length <= 1) return pairs;
+  const pairIds = pairs.map((p) => p.pairId);
+  const orderedIds = getRotatedCandidates(scope, pairIds, cursor);
+  const pairLookup = new Map(pairs.map((p) => [p.pairId, p]));
+  return orderedIds
+    .map((id) => pairLookup.get(id))
+    .filter((pair): pair is VisaCredentialPair => Boolean(pair));
+}
 
 function getVisaPavConfig() {
   const configuredUrls = collectSecretKeyPool([
     /^VISA_PAV_URLS?(?:_.*)?$/i,
     /^VISA_CARD_VALIDATION_URLS?(?:_.*)?$/i,
   ]).filter((u) => isSafeHttpsUrl(u));
-  const pavUrl = configuredUrls[0] || DEFAULT_VISA_PAV_URL;
+  const pavUrls = configuredUrls.length > 0 ? configuredUrls : [DEFAULT_VISA_PAV_URL];
 
-  const apiKeys = collectSecretKeyPool(
-    [/^VISA_(?:PAV|DIRECT)(?:_API)?_KEYS?(?:_.*)?$/i],
-    [/URL/i, /SECRET/i, /USER_ID/i]
-  ).filter((token) => !/^https?:\/\//i.test(token));
-
-  const sharedSecrets = collectSecretKeyPool([
-    /^VISA_(?:PAV_)?SHARED_SECRETS?(?:_.*)?$/i,
-  ]).filter((token) => !/^https?:\/\//i.test(token));
+  const { credentialPairs, apiKeyPoolSize, sharedSecretPoolSize } = buildVisaCredentialPairs('pav');
 
   const acquirerBin = (process.env.VISA_ACQUIRER_BIN || '408123').replace(/\D/g, '') || '408123';
   const acquirerCountryCode =
     (process.env.VISA_ACQUIRER_COUNTRY_CODE || '840').replace(/\D/g, '') || '840';
 
   return {
-    pavUrl,
-    apiKey: apiKeys[0] || '',
-    sharedSecret: sharedSecrets[0] || '',
-    liveConfigured: Boolean(apiKeys[0] && sharedSecrets[0]),
+    pavUrl: pavUrls[0],
+    pavUrls,
+    apiKey: credentialPairs[0]?.apiKey || '',
+    sharedSecret: credentialPairs[0]?.sharedSecret || '',
+    credentialPairs,
+    apiKeyPoolSize,
+    sharedSecretPoolSize,
+    urlPoolSize: pavUrls.length,
+    pairPoolSize: credentialPairs.length,
+    liveConfigured: credentialPairs.length > 0,
     acquirerBin,
     acquirerCountryCode,
   };
@@ -5098,11 +5991,6 @@ async function runVisaPavCardValidation(params: {
     };
   }
 
-  const urlObj = new URL(pavConfig.pavUrl);
-  const resourcePath = urlObj.pathname.replace(/^\/+/, '');
-  const queryString = `apikey=${pavConfig.apiKey}`;
-  urlObj.searchParams.set('apikey', pavConfig.apiKey);
-
   const acceptorCity = (params.city || 'Johannesburg').trim().slice(0, 25) || 'Johannesburg';
   const acceptorCountryRaw = (params.country || 'ZAF').trim().toUpperCase();
   const acceptorCountry =
@@ -5137,109 +6025,154 @@ async function runVisaPavCardValidation(params: {
   };
 
   const bodyStr = JSON.stringify(requestPayload);
-  const xPayToken = buildVisaXPayToken(resourcePath, queryString, bodyStr, pavConfig.sharedSecret);
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12_000);
-  try {
-    const upstream = await fetch(urlObj.toString(), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'x-pay-token': xPayToken,
-      },
-      body: bodyStr,
-      signal: controller.signal,
+  const candidateUrls = getRotatedCandidates('visa-pav-url', pavConfig.pavUrls, visaPavUrlCursor);
+  const candidatePairs = rotateVisaCredentialPairs('visa-pav-cred', pavConfig.credentialPairs, visaPavCredentialCursor);
+  const attempts: Array<{ pavUrl: string; cred: VisaCredentialPair }> = [];
+  const maxPairs = Math.max(candidateUrls.length, candidatePairs.length);
+  for (let i = 0; i < maxPairs; i += 1) {
+    attempts.push({
+      pavUrl: candidateUrls[i % candidateUrls.length],
+      cred: candidatePairs[i % candidatePairs.length],
     });
-
-    const rawText = await upstream.text();
-    let parsed: any = null;
-    try {
-      parsed = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      parsed = { rawText: rawText.slice(0, 400) };
-    }
-
-    if (!upstream.ok) {
-      const upstreamMsg =
-        parsed?.responseStatus?.message ||
-        parsed?.errorMessage ||
-        parsed?.message ||
-        `Visa PAV API returned HTTP ${upstream.status}.`;
-      const err: any = new Error(upstreamMsg);
-      err.status = upstream.status >= 400 && upstream.status < 500 ? 400 : 502;
-      throw err;
-    }
-
-    const actionCode = String(parsed?.actionCode || '');
-    const approved = actionCode === '00' || actionCode === '85';
-    if (actionCode && !approved) {
-      const err: any = new Error(
-        `Visa PAV declined card validation (actionCode ${actionCode}${
-          parsed?.cvv2ResultCode ? `, cvv2 ${parsed.cvv2ResultCode}` : ''
-        }).`
-      );
-      err.status = 400;
-      throw err;
-    }
-
-    return {
-      ok: true,
-      valid: true,
-      mode: 'visa-pav-sandbox' as const,
-      endpoint: pavConfig.pavUrl,
-      livePavAttempted: true,
-      cardBrand: brand,
-      isVisa,
-      cardLast4,
-      expiryYyMm: expiryCheck.yyMm,
-      actionCode: actionCode || '00',
-      approvalCode: parsed?.approvalCode ? String(parsed.approvalCode) : undefined,
-      cvv2ResultCode: parsed?.cvv2ResultCode ? String(parsed.cvv2ResultCode) : undefined,
-      responseCode: parsed?.responseCode ? String(parsed.responseCode) : '00',
-      transactionIdentifier: parsed?.transactionIdentifier
-        ? String(parsed.transactionIdentifier)
-        : undefined,
-      verificationRef,
-      message: `Visa PAV verified card •••• ${cardLast4} (${brand}) via ${pavConfig.pavUrl}${
-        parsed?.approvalCode ? ` · Approval ${parsed.approvalCode}` : ''
-      }.`,
-    };
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      const timeoutErr: any = new Error('Visa PAV card validation request timed out.');
-      timeoutErr.status = 504;
-      throw timeoutErr;
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
   }
+  visaPavRotationCount += 1;
+
+  let lastError: any = null;
+  for (let i = 0; i < attempts.length; i += 1) {
+    const { pavUrl, cred } = attempts[i];
+    const urlObj = new URL(pavUrl);
+    const resourcePath = urlObj.pathname.replace(/^\/+/, '');
+    const queryString = `apikey=${cred.apiKey}`;
+    urlObj.searchParams.set('apikey', cred.apiKey);
+    const xPayToken = buildVisaXPayToken(resourcePath, queryString, bodyStr, cred.sharedSecret);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    try {
+      const upstream = await fetch(urlObj.toString(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-pay-token': xPayToken,
+        },
+        body: bodyStr,
+        signal: controller.signal,
+      });
+
+      const rawText = await upstream.text();
+      let parsed: any = null;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        parsed = { rawText: rawText.slice(0, 400) };
+      }
+
+      if (!upstream.ok) {
+        const upstreamMsg =
+          parsed?.responseStatus?.message ||
+          parsed?.errorMessage ||
+          parsed?.message ||
+          `Visa PAV API returned HTTP ${upstream.status}.`;
+        const isTransientOrAuth =
+          upstream.status === 401 || upstream.status === 403 || upstream.status === 429 || upstream.status >= 500;
+        if (isTransientOrAuth) {
+          markKeyCooldown('visa-pav-cred', cred.pairId, upstream.status === 429 ? 60_000 : 180_000);
+          if (upstream.status >= 500) {
+            markKeyCooldown('visa-pav-url', pavUrl, 60_000);
+          }
+          if (i < attempts.length - 1) {
+            lastError = Object.assign(new Error(upstreamMsg), {
+              status: upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502,
+            });
+            continue;
+          }
+        }
+        const err: any = new Error(upstreamMsg);
+        err.status = upstream.status >= 400 && upstream.status < 500 ? 400 : 502;
+        throw err;
+      }
+
+      const actionCode = String(parsed?.actionCode || '');
+      const approved = actionCode === '00' || actionCode === '85';
+      if (actionCode && !approved) {
+        const err: any = new Error(
+          `Visa PAV declined card validation (actionCode ${actionCode}${
+            parsed?.cvv2ResultCode ? `, cvv2 ${parsed.cvv2ResultCode}` : ''
+          }).`
+        );
+        err.status = 400;
+        throw err;
+      }
+
+      return {
+        ok: true,
+        valid: true,
+        mode: 'visa-pav-sandbox' as const,
+        endpoint: pavUrl,
+        livePavAttempted: true,
+        cardBrand: brand,
+        isVisa,
+        cardLast4,
+        expiryYyMm: expiryCheck.yyMm,
+        actionCode: actionCode || '00',
+        approvalCode: parsed?.approvalCode ? String(parsed.approvalCode) : undefined,
+        cvv2ResultCode: parsed?.cvv2ResultCode ? String(parsed.cvv2ResultCode) : undefined,
+        responseCode: parsed?.responseCode ? String(parsed.responseCode) : '00',
+        transactionIdentifier: parsed?.transactionIdentifier
+          ? String(parsed.transactionIdentifier)
+          : undefined,
+        verificationRef,
+        message: `Visa PAV verified card •••• ${cardLast4} (${brand}) via ${pavUrl}${
+          parsed?.approvalCode ? ` · Approval ${parsed.approvalCode}` : ''
+        }.`,
+      };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        markKeyCooldown('visa-pav-url', pavUrl, 60_000);
+        const timeoutErr: any = new Error('Visa PAV card validation request timed out.');
+        timeoutErr.status = 504;
+        lastError = timeoutErr;
+        if (i < attempts.length - 1) continue;
+        throw timeoutErr;
+      }
+      if (err?.status === 400) {
+        throw err;
+      }
+      lastError = err;
+      if (i < attempts.length - 1) {
+        markKeyCooldown('visa-pav-cred', cred.pairId, 60_000);
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError || new Error('Visa PAV card validation failed.');
 }
 
-const DEFAULT_VISA_DIRECT_BASE_URL = 'https://sandbox.api.visa.com';
-
 function getVisaDirectConfig() {
-  const baseUrls = collectSecretKeyPool([
+  const configuredUrls = collectSecretKeyPool([
     /^VISA_DIRECT_BASE_URLS?(?:_.*)?$/i,
-  ]).filter((u) => isSafeHttpsUrl(u));
-  const baseUrl = (baseUrls[0] || DEFAULT_VISA_DIRECT_BASE_URL).replace(/\/+$/, '');
+  ])
+    .filter((u) => isSafeHttpsUrl(u))
+    .map((u) => u.replace(/\/+$/, ''));
+  const baseUrls = configuredUrls.length > 0 ? configuredUrls : [DEFAULT_VISA_DIRECT_BASE_URL];
 
-  const apiKeys = collectSecretKeyPool(
-    [/^VISA_(?:DIRECT|PAV)(?:_API)?_KEYS?(?:_.*)?$/i],
-    [/URL/i, /SECRET/i, /USER_ID/i]
-  ).filter((token) => !/^https?:\/\//i.test(token));
-
-  const sharedSecrets = collectSecretKeyPool([
-    /^VISA_(?:DIRECT|PAV)?_?SHARED_SECRETS?(?:_.*)?$/i,
-  ]).filter((token) => !/^https?:\/\//i.test(token));
+  const { credentialPairs, apiKeyPoolSize, sharedSecretPoolSize } = buildVisaCredentialPairs('direct');
 
   return {
-    baseUrl,
-    apiKey: apiKeys[0] || '',
-    sharedSecret: sharedSecrets[0] || '',
-    liveConfigured: Boolean(apiKeys[0] && sharedSecrets[0]),
+    baseUrl: baseUrls[0],
+    baseUrls,
+    apiKey: credentialPairs[0]?.apiKey || '',
+    sharedSecret: credentialPairs[0]?.sharedSecret || '',
+    credentialPairs,
+    apiKeyPoolSize,
+    sharedSecretPoolSize,
+    urlPoolSize: baseUrls.length,
+    pairPoolSize: credentialPairs.length,
+    liveConfigured: credentialPairs.length > 0,
   };
 }
 
@@ -5251,91 +6184,137 @@ async function callVisaDirectSandboxApi(options: {
 }) {
   const cfg = getVisaDirectConfig();
   const normalizedPath = options.resourcePath.replace(/^\/+/, '');
-  const fullTargetUrl = `${cfg.baseUrl}/${normalizedPath}`;
+  const defaultTargetUrl = `${cfg.baseUrl}/${normalizedPath}`;
 
   if (!cfg.liveConfigured) {
     const err: any = new Error(
-      `Visa Direct credentials (VISA_DIRECT_API_KEY and VISA_DIRECT_SHARED_SECRET) are not configured on the server for ${fullTargetUrl}.`
+      `Visa Direct credentials (VISA_DIRECT_API_KEY and VISA_DIRECT_SHARED_SECRET) are not configured on the server for ${defaultTargetUrl}.`
     );
     err.status = 503;
-    err.endpoint = fullTargetUrl;
+    err.endpoint = defaultTargetUrl;
     throw err;
   }
 
-  const urlObj = new URL(fullTargetUrl);
-  const queryEntries: Array<[string, string]> = [['apikey', cfg.apiKey]];
-  for (const [k, v] of Object.entries(options.queryParams || {})) {
-    if (v !== undefined && String(v).trim() !== '' && k !== 'apikey') {
-      queryEntries.push([k, String(v).trim()]);
-    }
-  }
-  queryEntries.sort(([a], [b]) => a.localeCompare(b));
-  for (const [k, v] of queryEntries) {
-    urlObj.searchParams.set(k, v);
-  }
-  const queryString = queryEntries.map(([k, v]) => `${k}=${v}`).join('&');
   const bodyStr = options.method === 'POST' ? JSON.stringify(options.body || {}) : '';
-  const xPayToken = buildVisaXPayToken(normalizedPath, queryString, bodyStr, cfg.sharedSecret);
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
-  try {
-    const upstream = await fetch(urlObj.toString(), {
-      method: options.method,
-      headers: {
-        ...(options.method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
-        Accept: 'application/json',
-        'x-pay-token': xPayToken,
-      },
-      ...(options.method === 'POST' ? { body: bodyStr } : {}),
-      signal: controller.signal,
+  const candidateBaseUrls = getRotatedCandidates('visa-direct-url', cfg.baseUrls, visaDirectUrlCursor);
+  const candidatePairs = rotateVisaCredentialPairs(
+    'visa-direct-cred',
+    cfg.credentialPairs,
+    visaDirectCredentialCursor
+  );
+  const attempts: Array<{ baseUrl: string; cred: VisaCredentialPair }> = [];
+  const maxAttempts = Math.max(candidateBaseUrls.length, candidatePairs.length);
+  for (let i = 0; i < maxAttempts; i += 1) {
+    attempts.push({
+      baseUrl: candidateBaseUrls[i % candidateBaseUrls.length],
+      cred: candidatePairs[i % candidatePairs.length],
     });
-
-    const rawText = await upstream.text();
-    let parsed: any = null;
-    try {
-      parsed = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      parsed = { rawText: rawText.slice(0, 500) };
-    }
-
-    if (!upstream.ok) {
-      const msg =
-        parsed?.responseStatus?.message ||
-        parsed?.errorMessage ||
-        parsed?.message ||
-        `Visa Direct API returned HTTP ${upstream.status}.`;
-      const err: any = new Error(msg);
-      err.status = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502;
-      err.endpoint = fullTargetUrl;
-      err.details = parsed;
-      throw err;
-    }
-
-    return {
-      ok: true,
-      endpoint: fullTargetUrl,
-      data: parsed,
-    };
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      const timeoutErr: any = new Error('Visa Direct API request timed out.');
-      timeoutErr.status = 504;
-      timeoutErr.endpoint = fullTargetUrl;
-      throw timeoutErr;
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
   }
+  visaDirectRotationCount += 1;
+
+  let lastError: any = null;
+  for (let i = 0; i < attempts.length; i += 1) {
+    const { baseUrl, cred } = attempts[i];
+    const fullTargetUrl = `${baseUrl}/${normalizedPath}`;
+    const urlObj = new URL(fullTargetUrl);
+    const queryEntries: Array<[string, string]> = [['apikey', cred.apiKey]];
+    for (const [k, v] of Object.entries(options.queryParams || {})) {
+      if (v !== undefined && String(v).trim() !== '' && k !== 'apikey') {
+        queryEntries.push([k, String(v).trim()]);
+      }
+    }
+    queryEntries.sort(([a], [b]) => a.localeCompare(b));
+    for (const [k, v] of queryEntries) {
+      urlObj.searchParams.set(k, v);
+    }
+    const queryString = queryEntries.map(([k, v]) => `${k}=${v}`).join('&');
+    const xPayToken = buildVisaXPayToken(normalizedPath, queryString, bodyStr, cred.sharedSecret);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const upstream = await fetch(urlObj.toString(), {
+        method: options.method,
+        headers: {
+          ...(options.method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+          Accept: 'application/json',
+          'x-pay-token': xPayToken,
+        },
+        ...(options.method === 'POST' ? { body: bodyStr } : {}),
+        signal: controller.signal,
+      });
+
+      const rawText = await upstream.text();
+      let parsed: any = null;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        parsed = { rawText: rawText.slice(0, 500) };
+      }
+
+      if (!upstream.ok) {
+        const msg =
+          parsed?.responseStatus?.message ||
+          parsed?.errorMessage ||
+          parsed?.message ||
+          `Visa Direct API returned HTTP ${upstream.status}.`;
+        const err: any = new Error(msg);
+        err.status = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502;
+        err.endpoint = fullTargetUrl;
+        err.details = parsed;
+
+        const isTransientOrAuth =
+          upstream.status === 401 || upstream.status === 403 || upstream.status === 429 || upstream.status >= 500;
+        if (isTransientOrAuth) {
+          markKeyCooldown('visa-direct-cred', cred.pairId, upstream.status === 429 ? 60_000 : 180_000);
+          if (upstream.status >= 500) {
+            markKeyCooldown('visa-direct-url', baseUrl, 60_000);
+          }
+          if (i < attempts.length - 1) {
+            lastError = err;
+            continue;
+          }
+        }
+        throw err;
+      }
+
+      return {
+        ok: true,
+        endpoint: fullTargetUrl,
+        data: parsed,
+      };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        markKeyCooldown('visa-direct-url', baseUrl, 60_000);
+        const timeoutErr: any = new Error('Visa Direct API request timed out.');
+        timeoutErr.status = 504;
+        timeoutErr.endpoint = fullTargetUrl;
+        lastError = timeoutErr;
+        if (i < attempts.length - 1) continue;
+        throw timeoutErr;
+      }
+      if (err?.status && err.status >= 400 && err.status < 500 && err.status !== 401 && err.status !== 403 && err.status !== 429) {
+        throw err;
+      }
+      lastError = err;
+      if (i < attempts.length - 1) {
+        markKeyCooldown('visa-direct-cred', cred.pairId, 60_000);
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError || new Error('Visa Direct API upstream unavailable.');
 }
 
 function getVisaPaymentCapabilities() {
   const pavConfig = getVisaPavConfig();
   const directConfig = getVisaDirectConfig();
-  const hasVisaDeveloper = Boolean(process.env.VISA_DEVELOPER_USER_ID?.trim());
-  const hasVisaDirect = Boolean(process.env.VISA_DIRECT_API_KEY?.trim());
-  const hasGatewayUrl = Boolean(process.env.VISA_GATEWAY_URL?.trim());
+  const hasVisaDeveloper = getVisaDeveloperUserIds().length > 0;
+  const hasVisaDirect = directConfig.apiKeyPoolSize > 0;
+  const hasGatewayUrl = getVisaGatewayUrls().length > 0;
   const liveVisaGatewayConfigured =
     pavConfig.liveConfigured || directConfig.liveConfigured || hasVisaDeveloper || hasVisaDirect || hasGatewayUrl;
 
@@ -5347,8 +6326,18 @@ function getVisaPaymentCapabilities() {
     liveVisaGatewayConfigured,
     pavCardValidationUrl: pavConfig.pavUrl,
     pavLiveConfigured: pavConfig.liveConfigured,
+    pavKeyPoolSize: pavConfig.pairPoolSize,
+    pavUrlPoolSize: pavConfig.urlPoolSize,
     visaDirectBaseUrl: directConfig.baseUrl,
     visaDirectLiveConfigured: directConfig.liveConfigured,
+    visaDirectKeyPoolSize: directConfig.apiKeyPoolSize,
+    visaDirectSecretPoolSize: directConfig.sharedSecretPoolSize,
+    visaDirectCredentialPoolSize: directConfig.pairPoolSize,
+    visaDirectUrlPoolSize: directConfig.urlPoolSize,
+    visaRotationCounters: {
+      visaPav: visaPavRotationCount,
+      visaDirect: visaDirectRotationCount,
+    },
     visaDirectEndpoints: {
       adjustment: `${directConfig.baseUrl}/visadirect/v1/adjustment`,
       cancelTransfer: `${directConfig.baseUrl}/visadirect/fundstransfer/cancel`,
@@ -6198,20 +7187,268 @@ wss.on('connection', async (clientWs: WebSocket) => {
   }
 });
 
+function getSafeRequestOrigin(req: express.Request): string {
+  const configuredOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (configuredOrigin && /^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(configuredOrigin)) {
+    return configuredOrigin;
+  }
+  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto = protoHeader === 'https' ? 'https' : 'http';
+  const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000')
+    .split(',')[0]
+    .trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHost) ? rawHost : 'localhost:3000';
+  return `${proto}://${safeHost}`;
+}
+
+interface PropertySeoEntry {
+  id: string;
+  title: string;
+  address: { street: string; city: string };
+  country: string;
+  price: number;
+  description: string;
+  images: string[];
+  details?: { beds?: number; baths?: number; area?: number };
+  listingType: string;
+  propertyType: string;
+  agent?: { name: string };
+}
+
+const LISTING_TYPE_MAP: Record<string, string> = {
+  ALL: 'All',
+  RENT: 'For Rent',
+  SALE: 'For Sale',
+  FOR_INVESTMENT: 'For Investment',
+};
+
+const PROPERTY_TYPE_MAP: Record<string, string> = {
+  ALL: 'All Types',
+  APARTMENT: 'Apartment',
+  HOUSE: 'House',
+  COMMERCIAL: 'Commercial',
+  STUDENT_HOUSING: 'Student Housing',
+  TOWNSHIP: 'Township Home',
+  RURAL: 'Rural Property',
+  LAND: 'Land',
+  LUXURY_ESTATE: 'Luxury Estate',
+  IN_CONSTRUCTION: 'In Construction',
+  SHORT_TERM_RENTAL: 'Short-term Stay',
+  HOTEL: 'Hotel',
+  TRANSPORT: 'Transport Rental',
+  WELLNESS: 'Wellness Retreat',
+};
+
+function loadPropertySeoCatalog(): PropertySeoEntry[] {
+  try {
+    const filePath = path.resolve(__dirname, 'africanProperties.ts');
+    if (!fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const blocks = raw.split(/\n\s*\{\s*\n\s*id:\s*/).slice(1);
+    const items: PropertySeoEntry[] = [];
+
+    for (const block of blocks) {
+      const idMatch = block.match(/^['"]([^'"]+)['"]/);
+      if (!idMatch) continue;
+      const titleMatch = block.match(/\ntitle:\s*(['"])((?:\\.|(?!\1).)*)\1/) || block.match(/title:\s*(['"])((?:\\.|(?!\1).)*)\1/);
+      const streetMatch = block.match(/street:\s*(['"])((?:\\.|(?!\1).)*)\1/);
+      const cityMatch = block.match(/city:\s*(['"])((?:\\.|(?!\1).)*)\1/);
+      const countryMatch = block.match(/country:\s*(['"])((?:\\.|(?!\1).)*)\1/);
+      const priceMatch = block.match(/\bprice:\s*(\d+(?:\.\d+)?)/);
+      const bedsMatch = block.match(/\bbeds:\s*(\d+)/);
+      const bathsMatch = block.match(/\bbaths:\s*(\d+)/);
+      const areaMatch = block.match(/\barea:\s*(\d+)/);
+      const descMatch = block.match(/description:\s*(['"])((?:\\.|(?!\1).)*)\1/);
+      const listingEnumMatch = block.match(/listingType:\s*ListingType\.([A-Z_]+)/);
+      const propEnumMatch = block.match(/propertyType:\s*PropertyType\.([A-Z_]+)/);
+      const agentNameMatch = block.match(/agent:\s*\{[^}]*name:\s*(['"])((?:\\.|(?!\1).)*)\1/);
+      const imagesBlockMatch = block.match(/images:\s*\[([\s\S]*?)\]/);
+      const images: string[] = [];
+      if (imagesBlockMatch) {
+        const imgMatches = imagesBlockMatch[1].matchAll(/['"]([^'"]+)['"]/g);
+        for (const m of imgMatches) {
+          if (m[1]) images.push(m[1]);
+        }
+      }
+
+      items.push({
+        id: idMatch[1],
+        title: (titleMatch?.[2] || 'AfriEstate Property').replace(/\\'/g, "'"),
+        address: {
+          street: (streetMatch?.[2] || '').replace(/\\'/g, "'"),
+          city: (cityMatch?.[2] || 'Cape Town').replace(/\\'/g, "'"),
+        },
+        country: (countryMatch?.[2] || 'South Africa').replace(/\\'/g, "'"),
+        price: priceMatch ? Number(priceMatch[1]) : 0,
+        description: (descMatch?.[2] || '').replace(/\\'/g, "'"),
+        images,
+        details: {
+          beds: bedsMatch ? Number(bedsMatch[1]) : undefined,
+          baths: bathsMatch ? Number(bathsMatch[1]) : undefined,
+          area: areaMatch ? Number(areaMatch[1]) : undefined,
+        },
+        listingType: LISTING_TYPE_MAP[listingEnumMatch?.[1] || 'RENT'] || 'For Rent',
+        propertyType: PROPERTY_TYPE_MAP[propEnumMatch?.[1] || 'APARTMENT'] || 'Apartment',
+        agent: agentNameMatch ? { name: agentNameMatch[2].replace(/\\'/g, "'") } : undefined,
+      });
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+const PROPERTY_SEO_CATALOG = loadPropertySeoCatalog();
+
+function buildRouteSeoBundleForRequest(req: express.Request) {
+  const origin = getSafeRequestOrigin(req);
+  const queryIndex = req.originalUrl.indexOf('?');
+  const search = queryIndex >= 0 ? req.originalUrl.slice(queryIndex) : '';
+  const resolved = resolveRouteFromLocation(req.path, search);
+  const matchedProperty = resolved.propertyId
+    ? PROPERTY_SEO_CATALOG.find((p) => String(p.id) === String(resolved.propertyId))
+    : undefined;
+
+  return buildSeoMetadataForRoute({
+    page: resolved.page,
+    origin,
+    property: matchedProperty
+      ? {
+          id: matchedProperty.id,
+          title: matchedProperty.title,
+          location: `${matchedProperty.address.street}, ${matchedProperty.address.city}, ${matchedProperty.country}`,
+          price: matchedProperty.price,
+          currency: 'ZAR',
+          description: matchedProperty.description,
+          images: matchedProperty.images,
+          bedrooms: matchedProperty.details?.beds,
+          bathrooms: matchedProperty.details?.baths,
+          sqft: matchedProperty.details?.area,
+          listingType: matchedProperty.listingType,
+          propertyType: matchedProperty.propertyType,
+          agent: matchedProperty.agent,
+        }
+      : undefined,
+    neighborhoodId: resolved.neighborhoodId,
+  });
+}
+
+// SEO & Redirect Routes
+app.get('/robots.txt', (req, res) => {
+  const origin = getSafeRequestOrigin(req);
+  res.type('text/plain').send(
+    [
+      'User-agent: *',
+      'Allow: /',
+      'Disallow: /api/',
+      'Disallow: /auth',
+      'Disallow: /dashboard',
+      'Disallow: /seeker-dashboard',
+      'Disallow: /agent-platform',
+      'Disallow: /investor-platform',
+      '',
+      `Sitemap: ${origin}/sitemap.xml`,
+    ].join('\n')
+  );
+});
+
+app.get('/sitemap.xml', (req, res) => {
+  const origin = getSafeRequestOrigin(req);
+  const today = new Date().toISOString().split('T')[0];
+  const staticUrls = (Object.values(PAGE_ROUTE_CONFIG) as Array<(typeof PAGE_ROUTE_CONFIG)[AppPage]>)
+    .filter((cfg) => cfg.indexable && cfg.page !== 'property-detail')
+    .map(
+      (cfg) =>
+        `  <url>\n    <loc>${origin}${cfg.path}</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>${cfg.changefreq}</changefreq>\n    <priority>${cfg.priority}</priority>\n  </url>`
+    );
+
+  const propertyUrls = PROPERTY_SEO_CATALOG.map(
+    (prop) =>
+      `  <url>\n    <loc>${origin}/property/${encodeURIComponent(String(prop.id))}</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>daily</changefreq>\n    <priority>0.8</priority>\n  </url>`
+  );
+
+  const xml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ...staticUrls,
+    ...propertyUrls,
+    '</urlset>',
+  ].join('\n');
+
+  res.type('application/xml').send(xml);
+});
+
+// Dedicated redirect links (/go/:slug and /go/:slug/:id)
+app.get(['/go/:slug', '/go/:slug/:id'], (req, res) => {
+  const resolved = resolveRouteFromLocation(req.path, req.originalUrl.split('?')[1] || '');
+  const targetPath = buildPagePath(resolved.page, {
+    propertyId: resolved.propertyId,
+    neighborhoodId: resolved.neighborhoodId,
+    authView: resolved.authView,
+  });
+  return res.redirect(302, targetPath);
+});
+
+// Canonical SEO redirects for friendly short aliases
+app.get(['/stays', '/hotels', '/flights', '/cars', '/wellness', '/rentals', '/signin', '/login', '/signup'], (req, res) => {
+  const resolved = resolveRouteFromLocation(req.path, req.originalUrl.split('?')[1] || '');
+  const targetPath = buildPagePath(resolved.page, {
+    authView: resolved.authView,
+  });
+  return res.redirect(301, targetPath);
+});
+
 // Vite middleware in dev or static files in production
 const isProduction = process.env.NODE_ENV === 'production';
 
 if (!isProduction) {
+  const { createServer: createViteServer } = await import('vite');
   const vite = await createViteServer({
     server: { middlewareMode: true },
-    appType: 'spa',
+    appType: 'custom',
   });
   app.use(vite.middlewares);
+  app.use(async (req, res, next) => {
+    if (
+      (req.method !== 'GET' && req.method !== 'HEAD') ||
+      req.path.startsWith('/api/') ||
+      req.path.startsWith('/@') ||
+      req.path.startsWith('/src/') ||
+      req.path.startsWith('/node_modules/') ||
+      Boolean(path.extname(req.path))
+    ) {
+      return next();
+    }
+    try {
+      const templatePath = path.resolve(__dirname, 'index.html');
+      const rawHtml = fs.readFileSync(templatePath, 'utf-8');
+      const transformedHtml = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+      const seoBundle = buildRouteSeoBundleForRequest(req);
+      const finalHtml = injectSeoMetadataIntoHtml(transformedHtml, seoBundle);
+      return res.status(200).set({ 'Content-Type': 'text/html' }).end(finalHtml);
+    } catch (e: any) {
+      vite.ssrFixStacktrace(e);
+      return next(e);
+    }
+  });
 } else {
   const distPath = path.resolve(__dirname, 'dist');
-  app.use(express.static(distPath));
-  app.use((_req, res) => {
-    res.sendFile(path.resolve(distPath, 'index.html'));
+  app.use(express.static(distPath, { index: false }));
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/')) {
+      return res.status(404).json({ error: 'API route not found.' });
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return next();
+    }
+    const distHtmlPath = path.resolve(distPath, 'index.html');
+    const rawHtml = fs.readFileSync(distHtmlPath, 'utf-8');
+    const seoBundle = buildRouteSeoBundleForRequest(req);
+    const finalHtml = injectSeoMetadataIntoHtml(rawHtml, seoBundle);
+    res.status(200).set({ 'Content-Type': 'text/html' }).send(finalHtml);
   });
 }
 

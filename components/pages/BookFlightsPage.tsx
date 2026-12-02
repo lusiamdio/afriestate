@@ -28,6 +28,7 @@ import {
   PriceAlertsModal,
 } from '../flights/FlightOperationsPanels';
 import PanAfricanVisaHub from '../flights/PanAfricanVisaHub';
+import OagAviationIntelligencePanel from '../flights/OagAviationIntelligencePanel';
 import { useCurrency } from '../../contexts/CurrencyContext';
 import { usePlatformState, resolveCityFromAirport } from '../../contexts/PlatformStateContext';
 import { fetchJsonStrict } from '../../lib/http';
@@ -627,9 +628,14 @@ const BookFlightsPage: React.FC<BookFlightsPageProps> = ({ currentUser, onBack, 
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
             />
-            {/* Embedded Real-Time Flight Tracker & Route Calculator Section */}
+            {/* Embedded Real-Time Flight Tracker, OAG Schedules/Connections & Route Calculator Section */}
             <section className="pt-2 space-y-6">
               <FlightStatusPanel initialQuery={statusQuery} initialDate={statusDate} />
+              <OagAviationIntelligencePanel
+                defaultOrigin={search.origin}
+                defaultDestination={search.destination}
+                defaultDate={search.departDate}
+              />
               <WidgetTabGroup
                 title="Aviation Route & Airport Distance Planner"
                 subtitle="Estimate exact sector flight durations and map airport-to-property transfer distances across Africa."
@@ -734,6 +740,11 @@ const BookFlightsPage: React.FC<BookFlightsPageProps> = ({ currentUser, onBack, 
         {section === 'status' && (
           <div className="space-y-6">
             <FlightStatusPanel initialQuery={statusQuery} initialDate={statusDate} />
+            <OagAviationIntelligencePanel
+              defaultOrigin={search.origin}
+              defaultDestination={search.destination}
+              defaultDate={search.departDate}
+            />
             <WidgetTabGroup
               title="Aviation Route & Airport Distance Planner"
               subtitle="Estimate sector flight times and measure ground transfer distance from arrival terminal to destination."
