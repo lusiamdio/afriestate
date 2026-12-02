@@ -113,7 +113,6 @@ import {
   PopiaCompliancePage,
 } from './components/pages/LegalCompliancePages';
 import { usePlatformState } from './contexts/PlatformStateContext';
-import PageNavigationBar from './components/PageNavigationBar';
 import {
   applyClientSeoMetadata,
   buildPagePath,
@@ -191,17 +190,6 @@ const App: React.FC = () => {
   const [pendingPropertyIdFromUrl, setPendingPropertyIdFromUrl] = useState<string | undefined>(
     initialResolvedRoute.propertyId
   );
-  const [navHistory, setNavHistory] = useState<{ entries: string[]; index: number }>(() => {
-    const startPath =
-      typeof window !== 'undefined'
-        ? buildPagePath(initialResolvedRoute.page, {
-            propertyId: initialResolvedRoute.propertyId,
-            neighborhoodId: initialResolvedRoute.neighborhoodId,
-            authView: initialResolvedRoute.authView,
-          })
-        : '/';
-    return { entries: [startPath], index: 0 };
-  });
   const [transportListMode, setTransportListMode] = useState<'hire' | 'sale'>('hire');
   const [filters, setFilters] = useState<SearchFilters>(initialFilters);
   const allPropertiesRef = useRef<Property[]>([]);
@@ -270,11 +258,6 @@ const App: React.FC = () => {
             '',
             nextPath
           );
-          setNavHistory((prev) => {
-            const nextEntries = prev.entries.slice(0, prev.index + 1);
-            nextEntries.push(nextPath);
-            return { entries: nextEntries, index: nextEntries.length - 1 };
-          });
         }
       } catch {
         // ignore history API errors in restricted sandboxes
@@ -741,20 +724,6 @@ const App: React.FC = () => {
       const matchedProp = resolved.propertyId
         ? allPropertiesRef.current.find((p) => String(p.id) === String(resolved.propertyId))
         : undefined;
-      const nextPath = buildPagePath(resolved.page, {
-        propertyId: resolved.propertyId,
-        neighborhoodId: resolved.neighborhoodId,
-        authView: resolved.authView,
-      });
-
-      setNavHistory((prev) => {
-        const existingIdx = prev.entries.lastIndexOf(nextPath);
-        if (existingIdx >= 0) {
-          return { ...prev, index: existingIdx };
-        }
-        const entries = [...prev.entries, nextPath];
-        return { entries, index: entries.length - 1 };
-      });
 
       navigateToPage(resolved.page, {
         property: matchedProp || undefined,
@@ -2709,32 +2678,6 @@ const App: React.FC = () => {
               setActiveTab('saved');
               scrollToSection('home', 'all-listings');
             }}
-          />
-          <PageNavigationBar
-            page={page}
-            canGoBack={navHistory.index > 0 || page !== 'home'}
-            canGoForward={navHistory.index < navHistory.entries.length - 1}
-            propertyId={selectedProperty?.id}
-            propertyTitle={selectedProperty?.title}
-            neighborhoodId={initialNeighborhoodId}
-            neighborhoodName={
-              initialNeighborhoodId
-                ? NEIGHBORHOOD_GUIDES.find((n) => n.id === initialNeighborhoodId)?.name
-                : undefined
-            }
-            onGoBack={() => {
-              if (navHistory.index > 0 && typeof window !== 'undefined') {
-                window.history.back();
-              } else {
-                navigateToPage('home');
-              }
-            }}
-            onGoForward={() => {
-              if (navHistory.index < navHistory.entries.length - 1 && typeof window !== 'undefined') {
-                window.history.forward();
-              }
-            }}
-            onGoHome={() => navigateToPage('home')}
           />
           <main className="flex-grow">
             {renderPage()}

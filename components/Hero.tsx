@@ -193,12 +193,8 @@ const Hero: React.FC<HeroProps> = ({
 
       {/* 2. Main Hero Content Container */}
       <div className="relative z-10 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-10 flex flex-col items-center text-center">
-        {/* Eyebrow & Market Coverage Line */}
+        {/* Market Coverage Line */}
         <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-slate-300 mb-5">
-          <span className="font-semibold text-amber-300 tracking-wide">
-            Pan-African Property Marketplace
-          </span>
-          <span aria-hidden="true" className="text-slate-500">·</span>
           <span>10,000+ Vetted African Listings</span>
           <span aria-hidden="true" className="text-slate-500">·</span>
           <span>54 Continental Markets</span>
