@@ -1,4 +1,5 @@
 import { fetchJsonStrict } from './http';
+import { supabase } from './supabase';
 
 export interface OagStatusResponse {
   baseUrlHost: string;
@@ -144,22 +145,37 @@ export function searchOagMasterEquipment(params: {
   });
 }
 
-export function getOagAlertsProfile(accountId: string) {
+async function getOagAuthHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...extra };
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // Allow server auth check to return 401
+  }
+  return headers;
+}
+
+export async function getOagAlertsProfile(accountId: string) {
   return fetchJsonStrict<OagApiResult>(
     `/api/travel/oag/alerts/profile/${encodeURIComponent(accountId.trim())}`,
     {
+      headers: await getOagAuthHeaders(),
       timeoutMs: 15000,
       retries: 0,
     }
   );
 }
 
-export function updateOagAlertsProfile(accountId: string, payload: Record<string, any>) {
+export async function updateOagAlertsProfile(accountId: string, payload: Record<string, any>) {
   return fetchJsonStrict<OagApiResult>(
     `/api/travel/oag/alerts/profile/${encodeURIComponent(accountId.trim())}`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: await getOagAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
       timeoutMs: 15000,
       retries: 0,

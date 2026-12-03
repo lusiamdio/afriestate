@@ -173,6 +173,13 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const [compareStayIds, setCompareStayIds] = useState<string[]>([]);
   const prefSyncTimerRef = useRef<number | null>(null);
+  const sharedJourneyRef = useRef<SharedJourneyState>(sharedJourney);
+  const savedStayIdsRef = useRef<string[]>(savedStayIds);
+  const unifiedBookingsRef = useRef<PlatformBookingRecord[]>(unifiedBookings);
+
+  sharedJourneyRef.current = sharedJourney;
+  savedStayIdsRef.current = savedStayIds;
+  unifiedBookingsRef.current = unifiedBookings;
 
   const syncTravelPrefsToSupabase = useCallback(
     (userId: string, username: string | undefined, journey: SharedJourneyState, stays: string[]) => {
@@ -203,6 +210,50 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
     []
   );
 
+  // Clean up any pending preference sync timer on unmount
+  useEffect(() => {
+    return () => {
+      if (prefSyncTimerRef.current) {
+        window.clearTimeout(prefSyncTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Cross-tab synchronization via window storage events
+  useEffect(() => {
+    const scopedBookingsKey = `${BOOKINGS_STORAGE_PREFIX}${userScope}`;
+    const scopedStaysKey = `${SAVED_STAYS_PREFIX}${userScope}`;
+
+    const handleStorageSync = (event: StorageEvent) => {
+      if (!event.key || event.newValue == null) return;
+      try {
+        if (event.key === JOURNEY_STORAGE_KEY) {
+          const parsed = JSON.parse(event.newValue) as Partial<SharedJourneyState>;
+          const merged = { ...DEFAULT_JOURNEY, ...parsed };
+          sharedJourneyRef.current = merged;
+          setSharedJourney(merged);
+        } else if (event.key === scopedBookingsKey) {
+          const parsed = JSON.parse(event.newValue);
+          if (Array.isArray(parsed)) {
+            unifiedBookingsRef.current = parsed;
+            setUnifiedBookings(parsed);
+          }
+        } else if (event.key === scopedStaysKey) {
+          const parsed = JSON.parse(event.newValue);
+          if (Array.isArray(parsed)) {
+            savedStayIdsRef.current = parsed;
+            setSavedStayIds(parsed);
+          }
+        }
+      } catch {
+        // Ignore malformed cross-tab payload
+      }
+    };
+
+    window.addEventListener('storage', handleStorageSync);
+    return () => window.removeEventListener('storage', handleStorageSync);
+  }, [userScope]);
+
   // Synchronize user-scoped bookings & saved stays cleanly whenever auth scope changes,
   // merging guest-session actions into the signed-in user scope and Supabase persistence.
   useEffect(() => {
@@ -226,6 +277,7 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
         writeStorageJson(scopedBookingsKey, mergedBookings);
         writeStorageJson(`${BOOKINGS_STORAGE_PREFIX}guest`, []);
       }
+      unifiedBookingsRef.current = mergedBookings;
       setUnifiedBookings(mergedBookings);
 
       const guestStays = readStorageJson<string[]>(`${SAVED_STAYS_PREFIX}guest`, []);
@@ -233,16 +285,53 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
       if (mergedStays.length === 0) {
         mergedStays.push('african-grand-hotel');
       }
+      savedStayIdsRef.current = mergedStays;
       setSavedStayIds(mergedStays);
       writeStorageJson(scopedStaysKey, mergedStays);
     } else {
+      const resolvedStays = scopedStays.length > 0 ? scopedStays : ['african-grand-hotel'];
+      unifiedBookingsRef.current = scopedBookings;
+      savedStayIdsRef.current = resolvedStays;
       setUnifiedBookings(scopedBookings);
-      setSavedStayIds(scopedStays.length > 0 ? scopedStays : ['african-grand-hotel']);
+      setSavedStayIds(resolvedStays);
     }
 
     if (!currentUser?.id) return;
 
     let active = true;
+
+    const mapDbBookingRow = (row: any): PlatformBookingRecord => ({
+      id: String(row.id),
+      category: row.category,
+      reference: row.reference,
+      title: row.title,
+      subtitle: row.subtitle || '',
+      city: row.city || '',
+      startDate: row.start_date || '',
+      endDate: row.end_date || undefined,
+      amountZar: Number(row.amount_zar) || 0,
+      status: row.status || 'Confirmed',
+      customerName: row.customer_name || '',
+      customerEmail: row.customer_email || '',
+      createdAt: row.created_at || new Date().toISOString(),
+      targetPage: row.target_page,
+    });
+
+    const mergeBookingsWithDb = (dbRows: any[]) => {
+      const mappedDb = dbRows.map(mapDbBookingRow);
+      const byRef = new Map<string, PlatformBookingRecord>();
+      mappedDb.forEach((b) => byRef.set(b.reference, b));
+      unifiedBookingsRef.current.forEach((b) => {
+        if (!byRef.has(b.reference)) byRef.set(b.reference, b);
+      });
+      const merged = Array.from(byRef.values())
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .slice(0, 60);
+      unifiedBookingsRef.current = merged;
+      setUnifiedBookings(merged);
+      writeStorageJson(scopedBookingsKey, merged);
+    };
+
     (async () => {
       try {
         await supabase.rpc('claim_guest_bookings');
@@ -267,88 +356,84 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
         if (!active) return;
 
         if (prefRow) {
+          const latestJourney = sharedJourneyRef.current;
           const mergedPrefs: SharedJourneyState = {
-            destinationCity: prefRow.destination_city || sharedJourney.destinationCity,
-            originAirport: prefRow.origin_airport || sharedJourney.originAirport,
-            destinationAirport: prefRow.destination_airport || sharedJourney.destinationAirport,
-            checkInDate: prefRow.check_in_date || sharedJourney.checkInDate,
-            returnDate: prefRow.return_date || sharedJourney.returnDate,
-            guestsLabel: prefRow.guests_label || sharedJourney.guestsLabel,
-            travelerCount: Number(prefRow.traveler_count) || sharedJourney.travelerCount,
+            destinationCity: prefRow.destination_city || latestJourney.destinationCity,
+            originAirport: prefRow.origin_airport || latestJourney.originAirport,
+            destinationAirport: prefRow.destination_airport || latestJourney.destinationAirport,
+            checkInDate: prefRow.check_in_date || latestJourney.checkInDate,
+            returnDate: prefRow.return_date || latestJourney.returnDate,
+            guestsLabel: prefRow.guests_label || latestJourney.guestsLabel,
+            travelerCount: Number(prefRow.traveler_count) || latestJourney.travelerCount,
           };
+          sharedJourneyRef.current = mergedPrefs;
           setSharedJourney(mergedPrefs);
           writeStorageJson(JOURNEY_STORAGE_KEY, mergedPrefs);
 
           if (Array.isArray(prefRow.saved_stay_ids) && prefRow.saved_stay_ids.length > 0) {
-            setSavedStayIds((prev) => {
-              const nextStays = Array.from(new Set([...prefRow.saved_stay_ids, ...prev]));
-              writeStorageJson(scopedStaysKey, nextStays);
-              return nextStays;
-            });
+            const nextStays = Array.from(new Set([...prefRow.saved_stay_ids, ...savedStayIdsRef.current]));
+            savedStayIdsRef.current = nextStays;
+            setSavedStayIds(nextStays);
+            writeStorageJson(scopedStaysKey, nextStays);
           }
         }
 
         if (Array.isArray(dbBookings) && dbBookings.length > 0) {
-          const mappedDb: PlatformBookingRecord[] = dbBookings.map((row: any) => ({
-            id: String(row.id),
-            category: row.category,
-            reference: row.reference,
-            title: row.title,
-            subtitle: row.subtitle || '',
-            city: row.city || '',
-            startDate: row.start_date || '',
-            endDate: row.end_date || undefined,
-            amountZar: Number(row.amount_zar) || 0,
-            status: row.status || 'Confirmed',
-            customerName: row.customer_name || '',
-            customerEmail: row.customer_email || '',
-            createdAt: row.created_at || new Date().toISOString(),
-            targetPage: row.target_page,
-          }));
-
-          setUnifiedBookings((prev) => {
-            const byRef = new Map<string, PlatformBookingRecord>();
-            mappedDb.forEach((b) => byRef.set(b.reference, b));
-            prev.forEach((b) => {
-              if (!byRef.has(b.reference)) byRef.set(b.reference, b);
-            });
-            const merged = Array.from(byRef.values())
-              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-              .slice(0, 60);
-            writeStorageJson(scopedBookingsKey, merged);
-            return merged;
-          });
+          mergeBookingsWithDb(dbBookings);
         }
       } catch {
         // Offline / local fallback preserved
       }
     })();
 
+    const bookingsChannel = supabase
+      .channel(`platform-bookings:${currentUser.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'platform_bookings' },
+        async () => {
+          if (!active) return;
+          try {
+            const { data: latestDbBookings } = await supabase
+              .from('platform_bookings')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(60);
+            if (active && Array.isArray(latestDbBookings)) {
+              mergeBookingsWithDb(latestDbBookings);
+            }
+          } catch {
+            // Keep local synchronized state on transient error
+          }
+        }
+      )
+      .subscribe();
+
     return () => {
       active = false;
+      supabase.removeChannel(bookingsChannel);
     };
   }, [userScope, currentUser?.id]);
 
   const updateSharedJourney = useCallback(
     (patch: Partial<SharedJourneyState>) => {
-      setSharedJourney((prev) => {
-        const next: SharedJourneyState = { ...prev, ...patch };
-        // Auto-resolve city <-> airport when only one side is updated
-        if (patch.destinationAirport && !patch.destinationCity) {
-          const mappedCity = resolveCityFromAirport(patch.destinationAirport);
-          if (mappedCity) next.destinationCity = mappedCity;
-        } else if (patch.destinationCity && !patch.destinationAirport) {
-          const mappedCode = resolveAirportFromCity(patch.destinationCity);
-          if (mappedCode) next.destinationAirport = mappedCode;
-        }
-        writeStorageJson(JOURNEY_STORAGE_KEY, next);
-        if (currentUser?.id) {
-          syncTravelPrefsToSupabase(currentUser.id, currentUser.username, next, savedStayIds);
-        }
-        return next;
-      });
+      const next: SharedJourneyState = { ...sharedJourneyRef.current, ...patch };
+      // Auto-resolve city <-> airport when only one side is updated
+      if (patch.destinationAirport && !patch.destinationCity) {
+        const mappedCity = resolveCityFromAirport(patch.destinationAirport);
+        if (mappedCity) next.destinationCity = mappedCity;
+      } else if (patch.destinationCity && !patch.destinationAirport) {
+        const mappedCode = resolveAirportFromCity(patch.destinationCity);
+        if (mappedCode) next.destinationAirport = mappedCode;
+      }
+      sharedJourneyRef.current = next;
+      setSharedJourney(next);
+      writeStorageJson(JOURNEY_STORAGE_KEY, next);
+      if (currentUser?.id) {
+        syncTravelPrefsToSupabase(currentUser.id, currentUser.username, next, savedStayIdsRef.current);
+      }
     },
-    [currentUser?.id, currentUser?.username, savedStayIds, syncTravelPrefsToSupabase]
+    [currentUser?.id, currentUser?.username, syncTravelPrefsToSupabase]
   );
 
   const addPlatformBooking = useCallback(
@@ -372,12 +457,11 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
         targetPage: booking.targetPage,
       };
 
-      setUnifiedBookings((prev) => {
-        const deduped = prev.filter((item) => item.reference !== entry.reference);
-        const next = [entry, ...deduped].slice(0, 60);
-        writeStorageJson(`${BOOKINGS_STORAGE_PREFIX}${userScope}`, next);
-        return next;
-      });
+      const deduped = unifiedBookingsRef.current.filter((item) => item.reference !== entry.reference);
+      const next = [entry, ...deduped].slice(0, 60);
+      unifiedBookingsRef.current = next;
+      setUnifiedBookings(next);
+      writeStorageJson(`${BOOKINGS_STORAGE_PREFIX}${userScope}`, next);
 
       const resolvedEmail = entry.customerEmail || currentUser?.email?.toLowerCase() || '';
       if (resolvedEmail.length >= 3) {
@@ -406,11 +490,12 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const updatePlatformBookingStatus = useCallback(
     (reference: string, status: PlatformBookingRecord['status']) => {
-      setUnifiedBookings((prev) => {
-        const next = prev.map((b) => (b.reference === reference ? { ...b, status } : b));
-        writeStorageJson(`${BOOKINGS_STORAGE_PREFIX}${userScope}`, next);
-        return next;
-      });
+      const next = unifiedBookingsRef.current.map((b) =>
+        b.reference === reference ? { ...b, status } : b
+      );
+      unifiedBookingsRef.current = next;
+      setUnifiedBookings(next);
+      writeStorageJson(`${BOOKINGS_STORAGE_PREFIX}${userScope}`, next);
       if (currentUser?.id) {
         Promise.resolve(
           supabase.from('platform_bookings').update({ status }).eq('reference', reference)
@@ -422,20 +507,19 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const toggleSavedStay = useCallback(
     (stayId: string): boolean => {
-      let added = false;
-      setSavedStayIds((prev) => {
-        const exists = prev.includes(stayId);
-        added = !exists;
-        const next = exists ? prev.filter((id) => id !== stayId) : [...prev, stayId];
-        writeStorageJson(`${SAVED_STAYS_PREFIX}${userScope}`, next);
-        if (currentUser?.id) {
-          syncTravelPrefsToSupabase(currentUser.id, currentUser.username, sharedJourney, next);
-        }
-        return next;
-      });
+      const current = savedStayIdsRef.current;
+      const exists = current.includes(stayId);
+      const added = !exists;
+      const next = exists ? current.filter((id) => id !== stayId) : [...current, stayId];
+      savedStayIdsRef.current = next;
+      setSavedStayIds(next);
+      writeStorageJson(`${SAVED_STAYS_PREFIX}${userScope}`, next);
+      if (currentUser?.id) {
+        syncTravelPrefsToSupabase(currentUser.id, currentUser.username, sharedJourneyRef.current, next);
+      }
       return added;
     },
-    [userScope, currentUser?.id, currentUser?.username, sharedJourney, syncTravelPrefsToSupabase]
+    [userScope, currentUser?.id, currentUser?.username, syncTravelPrefsToSupabase]
   );
 
   const toggleCompareStay = useCallback((stayId: string) => {

@@ -27,7 +27,7 @@
     "react-markdown": "9",
     "three": "^0.187.0",
     "tsx": "^4.23.15",
-    "ws": "^8.22.2"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/google.maps": "^3.67.0",

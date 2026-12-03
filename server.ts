@@ -105,11 +105,82 @@ const server = http.createServer(app);
 // Security headers for production hardening
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader(
+    'Content-Security-Policy',
+    "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com"
+  );
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(self)');
   next();
 });
+
+const SUPABASE_URL =
+  (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim() ||
+  'https://jbdykuibxxqrvdgaoxet.supabase.co';
+const SUPABASE_ANON_KEY =
+  (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim() ||
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpiZHlrdWlieHhxcnZkZ2FveGV0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzcyNDA5MTQsImV4cCI6MjA5MjgxNjkxNH0.Hp6ILAE7WMKIC7U1e4yaRkz9U9x1Sez-MyQW7upDgbk';
+
+function sanitizeUpstreamErrorMessage(rawMessage: unknown, fallback = 'Upstream request failed.'): string {
+  const text = typeof rawMessage === 'string' && rawMessage.trim() ? rawMessage.trim() : fallback;
+  return text
+    .replace(/([?&](?:apikey|api_key|key|token|subscription-key)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
+    .slice(0, 400);
+}
+
+async function requireAuthenticatedUser(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  try {
+    const authHeader = String(req.headers.authorization || '').trim();
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    const token = match?.[1]?.trim();
+    if (!token || token.length < 20) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Authentication required. Please sign in to access financial and account operations.',
+      });
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const verifyRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/user`, {
+        method: 'GET',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+      });
+      if (!verifyRes.ok) {
+        return res.status(401).json({
+          ok: false,
+          error: 'Session expired or invalid. Please sign in again.',
+        });
+      }
+      const userJson: any = await verifyRes.json();
+      if (!userJson?.id) {
+        return res.status(401).json({
+          ok: false,
+          error: 'Unable to verify authenticated user session.',
+        });
+      }
+      (req as any).authUser = userJson;
+      return next();
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return res.status(401).json({
+      ok: false,
+      error: 'Authentication verification failed. Please sign in again.',
+    });
+  }
+}
 
 // Sliding-window per-IP rate limiter for AI, travel, visa, neighborhood, and payment endpoints
 const apiRateBuckets = new Map<string, number[]>();
@@ -144,7 +215,8 @@ app.use('/api/gemini', createRateLimiter('gemini', 90));
 app.use('/api/ai', createRateLimiter('ai', 90));
 app.use('/api/payments', createRateLimiter('payments', 30));
 app.use('/api/banking', createRateLimiter('banking', 60));
-app.use('/api/visa-direct', createRateLimiter('visa-direct', 60));
+app.use('/api/visa-direct', createRateLimiter('visa-direct', 60), requireAuthenticatedUser);
+app.use('/api/banking/validate-connection', requireAuthenticatedUser);
 app.use('/api/visa', createRateLimiter('visa', 90));
 app.use('/api/travel', createRateLimiter('travel', 120));
 app.use('/api/neighborhood', createRateLimiter('neighborhood', 120));
@@ -3788,7 +3860,7 @@ app.get('/api/travel/oag/master-data/equipment', async (req, res) => {
 
 const OAG_ACCOUNT_ID_REGEX = /^[A-Za-z0-9._-]{2,80}$/;
 
-app.get('/api/travel/oag/alerts/profile/:accountId', async (req, res) => {
+app.get('/api/travel/oag/alerts/profile/:accountId', requireAuthenticatedUser, async (req, res) => {
   try {
     const accountId = String(req.params.accountId || '').trim();
     if (!OAG_ACCOUNT_ID_REGEX.test(accountId)) {
@@ -3803,12 +3875,12 @@ app.get('/api/travel/oag/alerts/profile/:accountId', async (req, res) => {
   } catch (err: any) {
     res.status(err?.status || 502).json({
       ok: false,
-      error: err?.message || 'OAG Flight Info Alerts profile lookup failed.',
+      error: sanitizeUpstreamErrorMessage(err?.message, 'OAG Flight Info Alerts profile lookup failed.'),
     });
   }
 });
 
-app.post('/api/travel/oag/alerts/profile/:accountId', async (req, res) => {
+app.post('/api/travel/oag/alerts/profile/:accountId', requireAuthenticatedUser, async (req, res) => {
   try {
     const accountId = String(req.params.accountId || '').trim();
     if (!OAG_ACCOUNT_ID_REGEX.test(accountId)) {
@@ -3825,7 +3897,7 @@ app.post('/api/travel/oag/alerts/profile/:accountId', async (req, res) => {
   } catch (err: any) {
     res.status(err?.status || 502).json({
       ok: false,
-      error: err?.message || 'OAG Flight Info Alerts profile update failed.',
+      error: sanitizeUpstreamErrorMessage(err?.message, 'OAG Flight Info Alerts profile update failed.'),
     });
   }
 });
@@ -6253,11 +6325,13 @@ async function callVisaDirectSandboxApi(options: {
       }
 
       if (!upstream.ok) {
-        const msg =
+        const msg = sanitizeUpstreamErrorMessage(
           parsed?.responseStatus?.message ||
-          parsed?.errorMessage ||
-          parsed?.message ||
-          `Visa Direct API returned HTTP ${upstream.status}.`;
+            parsed?.errorMessage ||
+            parsed?.message ||
+            `Visa Direct API returned HTTP ${upstream.status}.`,
+          `Visa Direct API returned HTTP ${upstream.status}.`
+        );
         const err: any = new Error(msg);
         err.status = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502;
         err.endpoint = fullTargetUrl;
@@ -7032,7 +7106,18 @@ app.post('/api/payments/settle', async (req, res) => {
 
     const cleanMetadata =
       typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
-        ? Object.fromEntries(Object.entries(metadata).slice(0, 20))
+        ? Object.fromEntries(
+            Object.entries(metadata)
+              .slice(0, 20)
+              .map(([k, v]) => [
+                String(k).slice(0, 64),
+                typeof v === 'string'
+                  ? v.slice(0, 200)
+                  : typeof v === 'number' || typeof v === 'boolean'
+                  ? v
+                  : String(v ?? '').slice(0, 200),
+              ])
+          )
         : {};
 
     res.json({

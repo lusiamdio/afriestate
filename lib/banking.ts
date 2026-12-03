@@ -276,6 +276,20 @@ const mapRowToAccount = (row: any): ConnectedPayoutAccount => ({
   storageMode: 'supabase',
 });
 
+async function getBankingAuthHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...extra };
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // Allow server to return 401 when no session is active
+  }
+  return headers;
+}
+
 export async function fetchVisaCapabilities(): Promise<VisaBankingCapabilities> {
   return fetchJsonStrict<VisaBankingCapabilities>('/api/banking/visa-capabilities', {
     timeoutMs: 8000,
@@ -298,7 +312,7 @@ export async function submitVisaDirectAdjustment(
 ): Promise<VisaDirectApiResponse> {
   return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/adjustment', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await getBankingAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
     timeoutMs: 16000,
   });
@@ -309,7 +323,7 @@ export async function cancelVisaDirectTransfer(
 ): Promise<VisaDirectApiResponse> {
   return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/fundstransfer/cancel', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await getBankingAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
     timeoutMs: 16000,
   });
@@ -320,7 +334,7 @@ export async function reverseVisaDirectTransaction(
 ): Promise<VisaDirectApiResponse> {
   return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/fundstransfer/reverse', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await getBankingAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
     timeoutMs: 16000,
   });
@@ -331,7 +345,7 @@ export async function fetchMvisaMerchantStatus(
 ): Promise<VisaDirectApiResponse> {
   return fetchJsonStrict<VisaDirectApiResponse>(
     `/api/visa-direct/mvisa/mr/${encodeURIComponent(statusIdentifier.trim())}`,
-    { timeoutMs: 16000 }
+    { headers: await getBankingAuthHeaders(), timeoutMs: 16000 }
   );
 }
 
@@ -340,7 +354,7 @@ export async function fetchMvisaCashInStatus(
 ): Promise<VisaDirectApiResponse> {
   return fetchJsonStrict<VisaDirectApiResponse>(
     `/api/visa-direct/mvisa/cashin/${encodeURIComponent(statusIdentifier.trim())}`,
-    { timeoutMs: 16000 }
+    { headers: await getBankingAuthHeaders(), timeoutMs: 16000 }
   );
 }
 
@@ -359,7 +373,7 @@ export async function queryVisaDirectTransaction(
 
   return fetchJsonStrict<VisaDirectApiResponse>(
     `/api/visa-direct/transaction-query?${qs.toString()}`,
-    { timeoutMs: 16000 }
+    { headers: await getBankingAuthHeaders(), timeoutMs: 16000 }
   );
 }
 
@@ -381,7 +395,7 @@ export async function fetchVisaDirectTransactionReport(
   const query = qs.toString();
   return fetchJsonStrict<VisaDirectApiResponse>(
     `/api/visa-direct/reports/transaction-data${query ? `?${query}` : ''}`,
-    { timeoutMs: 16000 }
+    { headers: await getBankingAuthHeaders(), timeoutMs: 16000 }
   );
 }
 
@@ -390,7 +404,7 @@ export async function inquireVisaAliasDirectory(
 ): Promise<VisaDirectApiResponse> {
   return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/alias-inquiry', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await getBankingAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
     timeoutMs: 16000,
   });
@@ -401,7 +415,7 @@ export async function requestVisaManagedLiquidityFxQuote(
 ): Promise<VisaDirectApiResponse> {
   return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/payouts/fx-quotes', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await getBankingAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
     timeoutMs: 16000,
   });
@@ -412,7 +426,7 @@ export async function fetchVisaPayoutStatusV2(
 ): Promise<VisaDirectApiResponse> {
   return fetchJsonStrict<VisaDirectApiResponse>(
     `/api/visa-direct/payouts/v2/${encodeURIComponent(payoutId.trim())}`,
-    { timeoutMs: 16000 }
+    { headers: await getBankingAuthHeaders(), timeoutMs: 16000 }
   );
 }
 
@@ -435,7 +449,7 @@ export async function fetchVisaPayoutMetadataV3(
 
   return fetchJsonStrict<VisaDirectApiResponse>(
     `/api/visa-direct/payouts/metadata?${qs.toString()}`,
-    { timeoutMs: 16000 }
+    { headers: await getBankingAuthHeaders(), timeoutMs: 16000 }
   );
 }
 
@@ -444,7 +458,7 @@ export async function createVisaPayoutV3(
 ): Promise<VisaDirectApiResponse> {
   return fetchJsonStrict<VisaDirectApiResponse>('/api/visa-direct/payouts/v3', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: await getBankingAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
     timeoutMs: 16000,
   });
@@ -490,7 +504,7 @@ export async function connectPayoutAccount(
     '/api/banking/validate-connection',
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: await getBankingAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(input),
       timeoutMs: 12000,
     }

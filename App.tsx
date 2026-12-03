@@ -569,21 +569,27 @@ const App: React.FC = () => {
 
   // Real-time properties subscription
   useEffect(() => {
+    let active = true;
     const propertiesChannel = supabase
       .channel('public:properties')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'properties' },
         async () => {
-          // Refetch properties when a modification happens
-          const allProps = await getProperties(false);
-          setAllProperties(allProps);
-          setInvestmentProperties(allProps.filter(p => p.listingType === ListingType.FOR_INVESTMENT));
+          try {
+            const allProps = await getProperties(false);
+            if (!active) return;
+            setAllProperties(allProps);
+            setInvestmentProperties(allProps.filter(p => p.listingType === ListingType.FOR_INVESTMENT));
+          } catch {
+            // Preserve last known properties snapshot on transient realtime failure
+          }
         }
       )
       .subscribe();
 
     return () => {
+      active = false;
       supabase.removeChannel(propertiesChannel);
     };
   }, []);
@@ -591,34 +597,61 @@ const App: React.FC = () => {
   // Real-time user specific data subscriptions
   useEffect(() => {
     if (!currentUser) return;
+    let active = true;
+    const safeFilterUsername = currentUser.username.replace(/[,()"\\*]/g, '').trim();
 
     const userChannel = supabase
-      .channel(`user-data:${currentUser.username}`)
+      .channel(`user-data:${safeFilterUsername || currentUser.id || 'user'}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'notifications', filter: `username=eq.${currentUser.username}` },
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notifications',
+          ...(safeFilterUsername ? { filter: `username=eq.${safeFilterUsername}` } : {}),
+        },
         async () => {
-          setNotifications((await getNotifications(currentUser)).map(n => ({...n, isRead: false })));
-          setReadNotificationIds(await getReadNotificationIds(currentUser.username));
+          try {
+            const [notifs, readIds] = await Promise.all([
+              getNotifications(currentUser),
+              getReadNotificationIds(currentUser.username),
+            ]);
+            if (!active) return;
+            setNotifications(notifs.map(n => ({ ...n, isRead: false })));
+            setReadNotificationIds(readIds);
+          } catch {
+            // Preserve existing notifications on transient sync error
+          }
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'messages' },
         async () => {
-          setMessages(await getMessagesForUser(currentUser.username));
+          try {
+            const latestMessages = await getMessagesForUser(currentUser.username);
+            if (active) setMessages(latestMessages);
+          } catch {
+            // Preserve existing messages on transient sync error
+          }
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'tour_requests' },
         async () => {
-          setTourRequests(await getTourRequests(currentUser.username));
+          try {
+            const latestTours = await getTourRequests(currentUser.username);
+            if (active) setTourRequests(latestTours);
+          } catch {
+            // Preserve existing tour requests on transient sync error
+          }
         }
       )
       .subscribe();
 
     return () => {
+      active = false;
       supabase.removeChannel(userChannel);
     };
   }, [currentUser]);

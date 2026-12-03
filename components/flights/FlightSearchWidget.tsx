@@ -297,7 +297,7 @@ const FlightSearchWidget: React.FC<FlightSearchWidgetProps> = ({
       <div
         role="dialog"
         aria-label={field === 'origin' ? 'Where are you flying from?' : 'Where are you flying to?'}
-        className="absolute left-0 top-full mt-2 w-full sm:w-[390px] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl z-50 p-4 text-left"
+        className="absolute left-0 top-full mt-2 w-[min(92vw,390px)] max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl z-50 p-4 text-left"
       >
         <div className="flex items-center justify-between mb-3">
           <p className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
@@ -625,7 +625,7 @@ const FlightSearchWidget: React.FC<FlightSearchWidgetProps> = ({
             </button>
 
             {openPicker === 'recent' && (
-              <div className="absolute right-0 top-full mt-2 w-72 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 shadow-xl z-50 p-2 space-y-1">
+              <div className="absolute right-0 top-full mt-2 w-[min(88vw,288px)] max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 shadow-xl z-50 p-2 space-y-1">
                 {RECENT_ROUTES.map((item) => (
                   <button
                     key={item.label}
@@ -768,7 +768,7 @@ const FlightSearchWidget: React.FC<FlightSearchWidgetProps> = ({
                 <div
                   role="dialog"
                   aria-label="Select your flight dates"
-                  className="absolute left-0 lg:-left-20 top-full mt-2 w-full sm:w-[600px] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl z-50 p-5"
+                  className="absolute left-0 sm:left-auto sm:right-0 lg:-left-20 lg:right-auto top-full mt-2 w-[min(92vw,600px)] max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl z-50 p-4 sm:p-5"
                 >
                   <div className="flex items-center justify-between mb-4">
                     <div>
@@ -878,7 +878,7 @@ const FlightSearchWidget: React.FC<FlightSearchWidgetProps> = ({
                 <div
                   role="dialog"
                   aria-label="Travellers and cabin class"
-                  className="absolute right-0 top-full mt-2 w-full sm:w-80 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl z-50 p-4 space-y-4"
+                  className="absolute right-0 top-full mt-2 w-[min(90vw,320px)] max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl z-50 p-4 space-y-4"
                 >
                   <p className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
                     Travellers &amp; class
