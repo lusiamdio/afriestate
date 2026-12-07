@@ -7,6 +7,7 @@ export interface AdminActionPayload {
   data: any;
   timestamp: string;
   sender?: string;
+  senderClientId?: string;
 }
 
 export type SovereignRoleKey =
@@ -32,6 +33,7 @@ export interface FeatureFlagsConfig {
   longTerm: boolean;
   transport: boolean;
   wellness: boolean;
+  flights: boolean;
   neighborhoods: boolean;
   professionals: boolean;
   hotelRegistration: boolean;
@@ -161,6 +163,7 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
     longTerm: true,
     transport: true,
     wellness: true,
+    flights: true,
     neighborhoods: true,
     professionals: true,
     hotelRegistration: true,
@@ -518,6 +521,8 @@ export const AdminStateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [governance, setGovernance] = useState<PlatformGovernanceState>(() => loadInitialGovernanceState());
   const [lastAction, setLastAction] = useState<AdminActionPayload | null>(null);
   const channelRef = useRef<any>(null);
+  const clientIdRef = useRef<string>(`cli_${Math.random().toString(36).slice(2, 10)}`);
+  const verifiedAdminIdsRef = useRef<Set<string>>(new Set());
 
   const persistGovernance = useCallback((next: PlatformGovernanceState) => {
     try {
@@ -530,10 +535,29 @@ export const AdminStateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       try {
         const { data: sessionData } = await supabase.auth.getSession();
         const user = sessionData?.session?.user;
-        const role = String(
-          user?.app_metadata?.role || user?.user_metadata?.role || ''
+        if (!user) return;
+
+        let role = String(
+          user.app_metadata?.role || user.user_metadata?.role || ''
         ).toLowerCase();
-        if (!user || (role !== 'super_admin' && role !== 'admin')) return;
+
+        if (role !== 'super_admin' && role !== 'admin') {
+          if (verifiedAdminIdsRef.current.has(user.id)) {
+            role = 'super_admin';
+          } else {
+            const { data: prof } = await supabase
+              .from('profiles')
+              .select('role')
+              .eq('id', user.id)
+              .maybeSingle();
+            role = String(prof?.role || '').toLowerCase();
+            if (role === 'super_admin' || role === 'admin') {
+              verifiedAdminIdsRef.current.add(user.id);
+            }
+          }
+        }
+
+        if (role !== 'super_admin' && role !== 'admin') return;
         await supabase.from('platform_governance').upsert({
           id: 'global',
           settings: next.settings,
@@ -541,12 +565,61 @@ export const AdminStateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           country_configs: next.countryConfigs,
           user_overrides: next.userOverrides,
           listing_overrides: next.listingOverrides,
+          updated_by: user.id,
           updated_at: new Date().toISOString(),
         });
       } catch {
         // Non-blocking in demo/offline or non-admin contexts
       }
     })();
+  }, []);
+
+  const hydrateFromRemoteRow = useCallback((data: any) => {
+    if (!data) return;
+    setGovernance((prev) => {
+      const merged: PlatformGovernanceState = {
+        ...prev,
+        settings: data.settings
+          ? {
+              ...DEFAULT_PLATFORM_SETTINGS,
+              ...data.settings,
+              announcementBanner: {
+                ...DEFAULT_PLATFORM_SETTINGS.announcementBanner,
+                ...(data.settings.announcementBanner || {}),
+              },
+              commissionRates: {
+                ...DEFAULT_PLATFORM_SETTINGS.commissionRates,
+                ...(data.settings.commissionRates || {}),
+              },
+              featureFlags: {
+                ...DEFAULT_PLATFORM_SETTINGS.featureFlags,
+                ...(data.settings.featureFlags || {}),
+              },
+              securityPolicies: {
+                ...DEFAULT_PLATFORM_SETTINGS.securityPolicies,
+                ...(data.settings.securityPolicies || {}),
+                aiModel:
+                  data.settings.securityPolicies?.aiModel === 'gemini-4-argon'
+                    ? 'gemini-4-argon'
+                    : 'gemini-4-hydrogen',
+              },
+            }
+          : prev.settings,
+        roleControls: data.role_controls ? { ...DEFAULT_ROLE_CONTROLS, ...data.role_controls } : prev.roleControls,
+        countryConfigs:
+          Array.isArray(data.country_configs) && data.country_configs.length > 0
+            ? data.country_configs
+            : prev.countryConfigs,
+        userOverrides: data.user_overrides || prev.userOverrides,
+        listingOverrides: data.listing_overrides || prev.listingOverrides,
+      };
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+      } catch {
+        // ignore
+      }
+      return merged;
+    });
   }, []);
 
   useEffect(() => {
@@ -560,30 +633,7 @@ export const AdminStateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           .eq('id', 'global')
           .maybeSingle();
         if (!active || !data) return;
-        setGovernance((prev) => ({
-          ...prev,
-          settings: data.settings
-            ? {
-                ...DEFAULT_PLATFORM_SETTINGS,
-                ...data.settings,
-                securityPolicies: {
-                  ...DEFAULT_PLATFORM_SETTINGS.securityPolicies,
-                  ...(data.settings.securityPolicies || {}),
-                  aiModel:
-                    data.settings.securityPolicies?.aiModel === 'gemini-4-argon'
-                      ? 'gemini-4-argon'
-                      : 'gemini-4-hydrogen',
-                },
-              }
-            : prev.settings,
-          roleControls: data.role_controls ? { ...DEFAULT_ROLE_CONTROLS, ...data.role_controls } : prev.roleControls,
-          countryConfigs:
-            Array.isArray(data.country_configs) && data.country_configs.length > 0
-              ? data.country_configs
-              : prev.countryConfigs,
-          userOverrides: data.user_overrides || prev.userOverrides,
-          listingOverrides: data.listing_overrides || prev.listingOverrides,
-        }));
+        hydrateFromRemoteRow(data);
       } catch {
         // Offline / table not provisioned yet
       }
@@ -599,8 +649,106 @@ export const AdminStateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     channel
       .on('broadcast', { event: 'admin-action' }, ({ payload }) => {
-        setLastAction(payload as AdminActionPayload);
+        const actionPayload = payload as AdminActionPayload;
+        setLastAction(actionPayload);
+
+        // Apply incoming cross-client governance state deltas when originated from another client/tab
+        if (actionPayload?.senderClientId && actionPayload.senderClientId !== clientIdRef.current) {
+          if (actionPayload.type === 'settings_updated' && actionPayload.data) {
+            const partial = actionPayload.data as Partial<PlatformSettings>;
+            setGovernance((prev) => {
+              const nextSettings: PlatformSettings = {
+                ...prev.settings,
+                ...partial,
+                announcementBanner: partial.announcementBanner
+                  ? { ...prev.settings.announcementBanner, ...partial.announcementBanner }
+                  : prev.settings.announcementBanner,
+                commissionRates: partial.commissionRates
+                  ? { ...prev.settings.commissionRates, ...partial.commissionRates }
+                  : prev.settings.commissionRates,
+                featureFlags: partial.featureFlags
+                  ? { ...prev.settings.featureFlags, ...partial.featureFlags }
+                  : prev.settings.featureFlags,
+                securityPolicies: partial.securityPolicies
+                  ? { ...prev.settings.securityPolicies, ...partial.securityPolicies }
+                  : prev.settings.securityPolicies,
+                updatedAt: Date.now(),
+              };
+              const next = { ...prev, settings: nextSettings };
+              try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+              } catch {
+                // ignore
+              }
+              return next;
+            });
+            window.dispatchEvent(
+              new CustomEvent('afriestate-admin-localization-sync', {
+                detail: {
+                  defaultCurrency: partial.defaultCurrency,
+                  defaultLanguage: partial.defaultLanguage,
+                },
+              })
+            );
+          } else if (actionPayload.type === 'settings_reset') {
+            setGovernance(DEFAULT_GOVERNANCE_STATE);
+          } else if (actionPayload.type === 'role_policy_updated' && actionPayload.data?.roleKey) {
+            const { roleKey, patch } = actionPayload.data as {
+              roleKey: SovereignRoleKey;
+              patch: Partial<RoleGovernanceConfig>;
+            };
+            setGovernance((prev) => {
+              const existing = prev.roleControls[roleKey];
+              if (!existing) return prev;
+              return {
+                ...prev,
+                roleControls: {
+                  ...prev.roleControls,
+                  [roleKey]: { ...existing, ...patch },
+                },
+              };
+            });
+          } else if (actionPayload.type === 'country_config_updated' && actionPayload.data?.code) {
+            const { code, patch } = actionPayload.data as {
+              code: string;
+              patch: Partial<CountryGovernanceConfig>;
+            };
+            setGovernance((prev) => ({
+              ...prev,
+              countryConfigs: prev.countryConfigs.map((c) => (c.code === code ? { ...c, ...patch } : c)),
+            }));
+          } else if (actionPayload.type === 'user_override_updated' && actionPayload.data?.id) {
+            const override = actionPayload.data as Omit<UserOverrideRecord, 'updatedAt'>;
+            setGovernance((prev) => {
+              const key = override.id.toLowerCase();
+              const existing = prev.userOverrides[key] || { id: override.id, updatedAt: Date.now() };
+              const merged = { ...existing, ...override, updatedAt: Date.now() };
+              const nextMap = { ...prev.userOverrides, [key]: merged };
+              if (override.email) nextMap[override.email.toLowerCase()] = merged;
+              return { ...prev, userOverrides: nextMap };
+            });
+          } else if (actionPayload.type === 'listing_override_updated' && actionPayload.data?.id) {
+            const override = actionPayload.data as Omit<ListingOverrideRecord, 'updatedAt'>;
+            setGovernance((prev) => {
+              const existing = prev.listingOverrides[override.id] || { id: override.id, updatedAt: Date.now() };
+              const merged = { ...existing, ...override, updatedAt: Date.now() };
+              return {
+                ...prev,
+                listingOverrides: { ...prev.listingOverrides, [override.id]: merged },
+              };
+            });
+          }
+        }
       })
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'platform_governance', filter: 'id=eq.global' },
+        (payload) => {
+          if (payload?.new) {
+            hydrateFromRemoteRow(payload.new);
+          }
+        }
+      )
       .subscribe();
 
     const handleStorageSync = (e: StorageEvent) => {
@@ -615,12 +763,13 @@ export const AdminStateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     window.addEventListener('storage', handleStorageSync);
 
     return () => {
+      active = false;
       window.removeEventListener('storage', handleStorageSync);
       if (channelRef.current) {
         supabase.removeChannel(channelRef.current);
       }
     };
-  }, []);
+  }, [hydrateFromRemoteRow]);
 
   const broadcastAdminAction = useCallback(async (type: string, data: any) => {
     const payload: AdminActionPayload = {
@@ -628,6 +777,7 @@ export const AdminStateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       data,
       timestamp: new Date().toISOString(),
       sender: 'SuperAdmin',
+      senderClientId: clientIdRef.current,
     };
     setLastAction(payload);
     try {

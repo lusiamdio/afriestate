@@ -87,6 +87,8 @@ interface DashboardPortalPageProps {
   onNotificationsDispatched?: (notifications: Notification[]) => void;
   isAuthLoading?: boolean;
   onNavigatePlatformPage?: (target: 'book-flights' | 'book-a-stay' | 'long-term-stays' | 'rent-a-car' | 'find-wellness') => void;
+  canOpenSuperAdmin?: boolean;
+  onOpenSuperAdmin?: () => void;
 }
 
 const roleMeta: Record<string, { title: string; badge: string }> = {
@@ -110,6 +112,8 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
     onLogout,
     onBackToMarketplace,
     onOpenAuth,
+    canOpenSuperAdmin = false,
+    onOpenSuperAdmin,
   } = props;
   const { settings, roleControls, userOverrides } = useAdminState();
 
@@ -171,15 +175,18 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
   const effectiveRoleKey = ((override?.role || user.role || 'user') as SovereignRoleKey);
   const rolePolicy = roleControls[effectiveRoleKey] || roleControls.user;
 
+  const isSuperAdminAccount = Boolean(canOpenSuperAdmin || user.isSuperAdmin);
+  const canUseInvestmentDesk = isSuperAdminAccount || rolePolicy.canAccessInvestmentDesk !== false;
+
   const resolvedView: 'agent' | 'investor' | 'user' =
     portalMode === 'agent'
       ? 'agent'
       : portalMode === 'investor'
-      ? 'investor'
+      ? (canUseInvestmentDesk ? 'investor' : 'user')
       : portalMode === 'seeker'
       ? 'user'
       : effectiveRoleKey === 'investor'
-      ? 'investor'
+      ? (canUseInvestmentDesk ? 'investor' : 'user')
       : ['agent', 'hotel_manager', 'developer', 'agency'].includes(effectiveRoleKey)
       ? 'agent'
       : 'user';
@@ -319,6 +326,17 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
               {theme === 'dark' ? <SunIcon className="w-4 h-4" /> : <MoonIcon className="w-4 h-4" />}
             </button>
 
+            {isSuperAdminAccount && onOpenSuperAdmin && (
+              <button
+                type="button"
+                onClick={onOpenSuperAdmin}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-[#0B1F1A] hover:bg-emerald-900 text-[#C9A35D] border border-[#C9A35D]/50 transition-colors whitespace-nowrap"
+              >
+                <ShieldCheckIcon className="w-4 h-4" />
+                <span>Admin Console</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onLogout}
@@ -330,6 +348,17 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
           </div>
         </div>
       </div>
+
+      {!canUseInvestmentDesk && (effectiveRoleKey === 'investor' || portalMode === 'investor') && (
+        <div className="px-4 sm:px-6 lg:px-8 py-2.5 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-900/60">
+          <div className="max-w-[1600px] mx-auto flex items-center gap-2 text-xs font-medium text-rose-800 dark:text-rose-200">
+            <LockClosedIcon className="w-4 h-4 shrink-0" />
+            <span>
+              Investment Desk access is currently paused for {rolePolicy.label} accounts by Platform Administration.
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Super Admin Governance Strip (when applicable) */}
       {(isWalletFrozen || !canPublishByPolicy || override?.status === 'Restricted' || override?.adminNote) && (

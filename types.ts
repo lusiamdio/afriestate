@@ -183,6 +183,8 @@ export interface User {
   kycStatus?: 'Not Started' | 'Pending Review' | 'Needs Manual Review' | 'Approved' | 'Rejected' | 'Flagged';
   status?: string;
   isWalletFrozen?: boolean;
+  isSuperAdmin?: boolean;
+  platformRole?: string;
 }
 
 export type KycVerificationStatus = 'Not Started' | 'Pending Review' | 'Needs Manual Review' | 'Approved' | 'Rejected';

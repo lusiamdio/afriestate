@@ -33,6 +33,7 @@ import {
 import { WhatsAppIcon } from './icons/SocialIcons';
 import { ChevronLeftIcon, ChevronRightIcon } from '@heroicons/react/20/solid';
 import { useCurrency } from '../contexts/CurrencyContext';
+import { useAdminState } from '../contexts/AdminStateContext';
 
 interface ShareMenuProps {
   propertyTitle: string;
@@ -100,6 +101,7 @@ const PropertyDetailModal: React.FC<PropertyDetailModalProps> = ({
   const [isShareMenuOpen, setIsShareMenuOpen] = useState(false);
   const shareRef = useRef<HTMLDivElement>(null);
   const { formatCurrency } = useCurrency();
+  const { settings } = useAdminState();
 
   const [isValuating, setIsValuating] = useState(false);
   const [valuation, setValuation] = useState<ValuationResult | null>(null);
@@ -132,7 +134,7 @@ Infrastructure: Solar=${property.hasSolar}, Generator=${property.hasGenerator}, 
 Provide estimated_value, confidence, and concise rationale.`;
 
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: settings.securityPolicies.aiModel || 'gemini-4-hydrogen',
         contents: prompt,
       });
 
@@ -434,36 +436,38 @@ Provide estimated_value, confidence, and concise rationale.`;
               </div>
 
               {/* AI Valuation Assistant */}
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-800">
-                <div className="flex items-center justify-between mb-2">
-                  <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
-                    <SparklesIcon className="w-4 h-4 text-amber-500" />
-                    <span>AfriEstate Property Intelligence Valuation</span>
+              {settings.featureFlags.aiValuation !== false && (
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+                      <SparklesIcon className="w-4 h-4 text-amber-500" />
+                      <span>AfriEstate Property Intelligence Valuation</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleRunValuation}
+                      disabled={isValuating}
+                      className="text-xs text-amber-700 dark:text-amber-400 font-semibold hover:underline"
+                    >
+                      {isValuating ? 'Analyzing market...' : valuation ? 'Re-calculate' : 'Estimate Fair Value'}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleRunValuation}
-                    disabled={isValuating}
-                    className="text-xs text-amber-700 dark:text-amber-400 font-semibold hover:underline"
-                  >
-                    {isValuating ? 'Analyzing market...' : valuation ? 'Re-calculate' : 'Estimate Fair Value'}
-                  </button>
+                  {valuation ? (
+                    <div className="mt-2 text-xs space-y-1">
+                      <p className="font-semibold text-slate-900 dark:text-white">
+                        Estimated Market Range: {formatCurrency(valuation.estimated_value)} · Confidence: {valuation.confidence}
+                      </p>
+                      <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                        {valuation.rationale}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-500">
+                      Get an instant AI-powered valuation benchmark comparing price per square meter and historical sales in {property.address.city}.
+                    </p>
+                  )}
                 </div>
-                {valuation ? (
-                  <div className="mt-2 text-xs space-y-1">
-                    <p className="font-semibold text-slate-900 dark:text-white">
-                      Estimated Market Range: {formatCurrency(valuation.estimated_value)} · Confidence: {valuation.confidence}
-                    </p>
-                    <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-                      {valuation.rationale}
-                    </p>
-                  </div>
-                ) : (
-                  <p className="text-xs text-slate-500">
-                    Get an instant AI-powered valuation benchmark comparing price per square meter and historical sales in {property.address.city}.
-                  </p>
-                )}
-              </div>
+              )}
 
               {/* Amenities */}
               <div>

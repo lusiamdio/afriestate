@@ -30,11 +30,12 @@ import {
   type StayTermMode,
   type UserIntentType,
 } from '../../data/stayDetailData';
-import { ListingType, PropertyType, type Property } from '../../types';
+import { ListingType, PropertyStatus, PropertyType, type Property } from '../../types';
 import { GoogleGenAI } from '../../lib/ai';
 import { resolveProvinceForCity } from '../../lib/data';
 import { useToast } from '../../contexts/ToastContext';
 import { usePlatformState } from '../../contexts/PlatformStateContext';
+import { useAdminState } from '../../contexts/AdminStateContext';
 import { SharePropertyModal } from '../stay/StayModals';
 import { getPublishedStayProfiles } from '../../lib/data';
 import { generateListingSignature, sanitizeSafeUrl, sanitizeText } from '../../lib/security';
@@ -77,6 +78,7 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
   onListLongTermProperty,
 }) => {
   const { addToast } = useToast();
+  const { settings, countryConfigs, listingOverrides } = useAdminState();
   const {
     sharedJourney,
     updateSharedJourney,
@@ -244,7 +246,30 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
     STAY_CATALOG_PROPERTIES.forEach(pushIfNew);
     mappedFromProperties.forEach(pushIfNew);
 
-    const allMerged = Array.from(seen.values());
+    const disabledCountries = new Set(
+      countryConfigs.filter((c) => !c.enabled).map((c) => c.name.toLowerCase())
+    );
+
+    const allMerged = Array.from(seen.values())
+      .filter((item) => {
+        const ov = listingOverrides[item.id];
+        if (ov?.hidden) return false;
+        if (ov?.status && ov.status !== PropertyStatus.ACTIVE) return false;
+        if (item.country && disabledCountries.has(item.country.toLowerCase())) return false;
+        return true;
+      })
+      .map((item) => {
+        const ov = listingOverrides[item.id];
+        if (ov?.priceOverride !== undefined) {
+          return {
+            ...item,
+            monthlyFromZar: ov.priceOverride,
+            nightlyFromZar: Math.max(450, Math.round(ov.priceOverride / 20)),
+          };
+        }
+        return item;
+      });
+
     if (termMode === 'long-term') {
       return [...allMerged].sort((a, b) => {
         const aScore = a.category === 'Serviced Apartments' ? 0 : 1;
@@ -253,7 +278,7 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
       });
     }
     return allMerged;
-  }, [properties, publishedStays, termMode]);
+  }, [properties, publishedStays, termMode, countryConfigs, listingOverrides]);
 
   const filteredStays = useMemo(() => {
     return catalogList.filter((item) => {
@@ -297,7 +322,7 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
     try {
       const ai = new GoogleGenAI();
       const res = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: settings.securityPolicies.aiModel || 'gemini-4-hydrogen',
         contents: `You are AfriEstate Stays Concierge. User is looking for a ${termMode} stay (${userIntent}). Question: "${q}". Recommend between The African Grand Hotel (Cape Town beachfront, R2,450/night or R48,500/mo), Nyarutarama Ridge (Kigali extended stays, R34,200/mo), Sandton Meridian (Johannesburg CBD, R32,500/mo), or Serengeti Horizon Luxury Lodge (Tanzania, R4,950/night) in 2 concise sentences.`,
       });
       if (res.text && res.text.trim().length > 10) {
@@ -603,14 +628,16 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
               ))}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setIsAiOpen(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#C99A3D] text-[#151515] text-xs font-bold hover:brightness-105"
-            >
-              <SparklesIcon className="w-4 h-4" />
-              <span>Ask AfriEstate Stay AI</span>
-            </button>
+            {settings.featureFlags.aiConcierge !== false && (
+              <button
+                type="button"
+                onClick={() => setIsAiOpen(true)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#C99A3D] text-[#151515] text-xs font-bold hover:brightness-105"
+              >
+                <SparklesIcon className="w-4 h-4" />
+                <span>Ask AfriEstate Stay AI</span>
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -1171,7 +1198,7 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
       )}
 
       {/* AI Concierge Drawer */}
-      {isAiOpen && (
+      {isAiOpen && settings.featureFlags.aiConcierge !== false && (
         <div className="fixed inset-0 z-50 flex justify-end">
           <div className="absolute inset-0 bg-black/50" onClick={() => setIsAiOpen(false)} />
           <div className="relative z-10 w-full max-w-md bg-white dark:bg-slate-900 h-full flex flex-col border-l border-[#E4E1D9] dark:border-slate-800 shadow-2xl">

@@ -4,7 +4,7 @@ import { CURRENCY_SYMBOLS, CURRENCY_CONVERSION_RATES } from '../constants';
 
 interface CurrencyContextType {
   currency: Currency;
-  setCurrency: (currency: Currency) => void;
+  setCurrency: (currency: Currency, fromAdmin?: boolean) => void;
   formatCurrency: (amount: number, options?: Intl.NumberFormatOptions) => string;
 }
 
@@ -26,7 +26,25 @@ export const CurrencyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     localStorage.setItem('currency', currency);
   }, [currency]);
 
-  const setCurrency = (newCurrency: Currency) => {
+  useEffect(() => {
+    const handleAdminSync = (e: Event) => {
+      const detail = (e as CustomEvent<{ defaultCurrency?: Currency }>).detail;
+      if (!detail?.defaultCurrency || !Object.values(Currency).includes(detail.defaultCurrency)) return;
+      const userLocked = localStorage.getItem('currency_user_override') === '1';
+      if (!userLocked) {
+        setCurrencyState(detail.defaultCurrency);
+      }
+    };
+    window.addEventListener('afriestate-admin-localization-sync', handleAdminSync);
+    return () => window.removeEventListener('afriestate-admin-localization-sync', handleAdminSync);
+  }, []);
+
+  const setCurrency = (newCurrency: Currency, fromAdmin = false) => {
+    if (!fromAdmin) {
+      localStorage.setItem('currency_user_override', '1');
+    } else {
+      localStorage.removeItem('currency_user_override');
+    }
     setCurrencyState(newCurrency);
   };
 

@@ -834,7 +834,7 @@ export const getUsers = async (): Promise<User[]> => {
     try {
         const { data, error } = await supabase
             .from('profiles')
-            .select('id, username, full_name, email, role, phone, office_address, company_name, agency_name, profile_picture, country, is_verified, kyc_status, status, is_wallet_frozen');
+            .select('id, username, full_name, email, role, phone, office_address, company_name, agency_name, profile_picture, country, is_verified, kyc_status, status, is_wallet_frozen, can_publish, admin_note');
         if (error) return [];
         return (data || []).map((u: any) => ({
             id: u.id,
@@ -842,6 +842,8 @@ export const getUsers = async (): Promise<User[]> => {
             fullName: u.full_name,
             email: u.email,
             role: u.role === 'agent' || u.role === 'investor' ? u.role : 'user',
+            platformRole: u.role || 'user',
+            isSuperAdmin: u.role === 'super_admin',
             phone: u.phone,
             officeAddress: u.office_address,
             companyName: u.company_name,
@@ -905,6 +907,8 @@ export const authenticateUser = async (email: string, password: string): Promise
             fullName: profile?.full_name || authData.user.user_metadata?.full_name || 'AfriEstate Member',
             email: profile?.email || authData.user.email || email,
             role: resolvedRole === 'agent' || resolvedRole === 'investor' ? resolvedRole : 'user',
+            platformRole: resolvedRole,
+            isSuperAdmin: resolvedRole === 'super_admin',
             isVerified: Boolean(profile?.is_verified),
             kycStatus: profile?.kyc_status,
             status: profile?.status || 'Active',
@@ -1754,4 +1758,232 @@ export const saveHotelRegistration = async (payload: HotelRegistrationPayload): 
 export const getHotelRegistrations = async (): Promise<HotelRegistrationPayload[]> => {
     return readLocalJson<HotelRegistrationPayload[]>(HOTEL_REGISTRATIONS_KEY, []);
 };
+
+// --- Super Admin Live Database Hydration & RPC Sync Helpers ---
+export interface AdminRemoteProfileRow {
+    id: string;
+    username: string;
+    fullName: string;
+    email: string;
+    platformRole: string;
+    agencyName?: string;
+    companyName?: string;
+    phone?: string;
+    country?: string;
+    status: string;
+    kycStatus: string;
+    isVerified: boolean;
+    isWalletFrozen: boolean;
+    canPublish: boolean;
+    adminNote?: string;
+    createdAt?: string;
+}
+
+export interface AdminRemoteKycRow {
+    id: string;
+    username: string;
+    role: string;
+    status: string;
+    documentType?: string;
+    provider?: string;
+    rejectionReason?: string;
+    updatedAt?: string;
+}
+
+export interface AdminRemoteLedgerBundle {
+    stayBookings: StayBookingRecord[];
+    moderationReports: Array<{
+        id: string;
+        contentType: string;
+        targetId: string;
+        reporter: string;
+        reason: string;
+        status: string;
+        createdAt: string;
+    }>;
+    escrowRows: Array<{
+        id: string;
+        senderName: string;
+        recipientName: string;
+        propertyTitle: string;
+        amountZar: number;
+        status: string;
+        createdAt: string;
+    }>;
+}
+
+export const fetchAdminProfilesAndKyc = async (): Promise<{
+    profiles: AdminRemoteProfileRow[];
+    kycCases: AdminRemoteKycRow[];
+}> => {
+    try {
+        const [{ data: profData }, { data: kycData }] = await Promise.all([
+            supabase
+                .from('profiles')
+                .select('id, username, full_name, email, role, agency_name, company_name, phone, country, status, kyc_status, is_verified, is_wallet_frozen, can_publish, admin_note, created_at')
+                .order('created_at', { ascending: false })
+                .limit(200),
+            supabase
+                .from('kyc_verifications')
+                .select('id, username, role, status, document_type, provider, rejection_reason, updated_at')
+                .order('updated_at', { ascending: false })
+                .limit(100),
+        ]);
+
+        const profiles: AdminRemoteProfileRow[] = Array.isArray(profData)
+            ? profData.map((r: any) => ({
+                  id: String(r.id),
+                  username: r.username || r.email || String(r.id),
+                  fullName: r.full_name || r.username || 'AfriEstate Member',
+                  email: r.email || r.username || '',
+                  platformRole: r.role || 'user',
+                  agencyName: r.agency_name || undefined,
+                  companyName: r.company_name || undefined,
+                  phone: r.phone || undefined,
+                  country: r.country || 'South Africa',
+                  status: r.status || 'Active',
+                  kycStatus: r.kyc_status || 'Not Started',
+                  isVerified: Boolean(r.is_verified),
+                  isWalletFrozen: Boolean(r.is_wallet_frozen),
+                  canPublish: r.can_publish !== false,
+                  adminNote: r.admin_note || undefined,
+                  createdAt: r.created_at || undefined,
+              }))
+            : [];
+
+        const kycCases: AdminRemoteKycRow[] = Array.isArray(kycData)
+            ? kycData.map((k: any) => ({
+                  id: String(k.id),
+                  username: k.username,
+                  role: k.role || 'user',
+                  status: k.status || 'Pending Review',
+                  documentType: k.document_type || 'ID Verification',
+                  provider: k.provider || 'FaceOnLive KYC',
+                  rejectionReason: k.rejection_reason || undefined,
+                  updatedAt: k.updated_at || undefined,
+              }))
+            : [];
+
+        return { profiles, kycCases };
+    } catch {
+        return { profiles: [], kycCases: [] };
+    }
+};
+
+export const fetchAdminLiveLedgerData = async (): Promise<AdminRemoteLedgerBundle> => {
+    const localBookings = readLocalJson<StayBookingRecord[]>(STAY_BOOKINGS_KEY, []);
+    try {
+        const [{ data: bookingsData }, { data: reportsData }, { data: escrowData }] = await Promise.all([
+            supabase.from('stay_bookings').select('*').order('created_at', { ascending: false }).limit(100),
+            supabase.from('moderation_reports').select('*').order('created_at', { ascending: false }).limit(100),
+            supabase.from('escrow_transactions').select('*').order('created_at', { ascending: false }).limit(100),
+        ]);
+
+        const stayBookings: StayBookingRecord[] = Array.isArray(bookingsData) && bookingsData.length > 0
+            ? bookingsData.map((row: any) => ({
+                  id: String(row.id),
+                  bookingRef: row.booking_ref,
+                  propertyId: row.property_id,
+                  propertyName: row.property_name,
+                  roomId: row.room_id,
+                  roomName: row.room_name,
+                  ratePlanName: row.rate_plan_name,
+                  termMode: row.term_mode,
+                  checkIn: row.check_in,
+                  checkOut: row.check_out,
+                  guestsLabel: row.guests_label,
+                  nights: Number(row.nights) || 1,
+                  months: Number(row.months) || 0,
+                  guestName: row.guest_name,
+                  guestEmail: row.guest_email,
+                  payOption: row.pay_option || 'now',
+                  baseSubtotal: Number(row.base_subtotal_zar) || 0,
+                  taxes: Number(row.taxes_zar) || 0,
+                  serviceFee: Number(row.service_fee_zar) || 0,
+                  grandTotal: Number(row.grand_total_zar) || 0,
+                  payToday: Number(row.pay_today_zar) || 0,
+                  payAtProperty: Number(row.pay_at_property_zar) || 0,
+                  status: row.status || 'Confirmed',
+                  createdAt: row.created_at ? new Date(row.created_at).getTime() : Date.now(),
+              }))
+            : localBookings;
+
+        const moderationReports = Array.isArray(reportsData)
+            ? reportsData.map((r: any) => ({
+                  id: String(r.id),
+                  contentType: r.content_type || 'Property Listing',
+                  targetId: r.target_id || '',
+                  reporter: r.reporter_username || 'User',
+                  reason: r.reason || r.details || 'Flagged for admin review',
+                  status: r.status || 'Pending Investigation',
+                  createdAt: r.created_at || new Date().toISOString(),
+              }))
+            : [];
+
+        const escrowRows = Array.isArray(escrowData)
+            ? escrowData.map((e: any) => ({
+                  id: String(e.id),
+                  senderName: e.sender_name || e.buyer_username || 'Buyer',
+                  recipientName: e.recipient_name || e.seller_username || 'Partner',
+                  propertyTitle: e.property_title || e.reference || 'Property Escrow',
+                  amountZar: Number(e.amount_zar ?? e.amount) || 0,
+                  status: e.status || 'Held in Escrow',
+                  createdAt: e.created_at || new Date().toISOString(),
+              }))
+            : [];
+
+        return { stayBookings, moderationReports, escrowRows };
+    } catch {
+        return { stayBookings: localBookings, moderationReports: [], escrowRows: [] };
+    }
+};
+
+export const syncAdminUserGovernanceRpc = async (params: {
+    usernameOrEmail: string;
+    role?: string;
+    status?: 'Active' | 'Suspended' | 'Pending Verification' | 'Restricted';
+    kycStatus?: 'Not Started' | 'Pending Review' | 'Needs Manual Review' | 'Approved' | 'Rejected' | 'Flagged';
+    isWalletFrozen?: boolean;
+    canPublish?: boolean;
+    adminNote?: string;
+}): Promise<boolean> => {
+    try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (!sessionData?.session?.user) return false;
+        const { error } = await supabase.rpc('admin_update_user_governance', {
+            p_username: params.usernameOrEmail,
+            p_role: params.role || null,
+            p_status: params.status || null,
+            p_kyc_status: params.kycStatus || null,
+            p_is_wallet_frozen: params.isWalletFrozen ?? null,
+            p_can_publish: params.canPublish ?? null,
+            p_admin_note: params.adminNote || null,
+        });
+        return !error;
+    } catch {
+        return false;
+    }
+};
+
+export const syncAdminPropertyReviewRpc = async (params: {
+    propertyId: string;
+    status: PropertyStatus;
+    verified?: boolean;
+    featured?: boolean;
+}): Promise<boolean> => {
+    try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (!sessionData?.session?.user) return false;
+        const { error } = await supabase.rpc('review_property_listing', {
+            p_property_id: params.propertyId,
+            p_status: params.status,
+            p_verified: params.verified ?? null,
+            p_featured: params.featured ?? null,
+        });
+        return !error;
+    } catch {
+        return false;
+    }
+};
+
 

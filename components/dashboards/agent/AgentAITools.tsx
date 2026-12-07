@@ -3,6 +3,7 @@ import { GoogleGenAI, Type, parseAiJson } from '../../../lib/ai';
 import { blobToBase64 } from '../../../lib/utils';
 import { VideoCameraIcon, CameraIcon, SparklesIcon, CpuChipIcon } from '../../icons/ActionIcons';
 import { PropertyType } from '../../../types';
+import { useAdminState } from '../../../contexts/AdminStateContext';
 
 type AITab = 'descGen' | 'priceRec' | 'contentAnalyzer' | 'imageGen' | 'videoGen';
 
@@ -13,6 +14,9 @@ const primaryBtnClasses =
 
 const AgentAITools: React.FC = () => {
   const [activeTab, setActiveTab] = useState<AITab>('descGen');
+  const { settings } = useAdminState();
+  const aiEnabled = settings.featureFlags.aiValuation !== false;
+  const aiModel = settings.securityPolicies.aiModel || 'gemini-4-hydrogen';
 
   const tools: { id: AITab; label: string; icon: React.ElementType }[] = [
     { id: 'descGen', label: 'Listing Copy', icon: SparklesIcon },
@@ -21,6 +25,24 @@ const AgentAITools: React.FC = () => {
     { id: 'imageGen', label: 'Visual Studio', icon: CameraIcon },
     { id: 'videoGen', label: 'Video Reels', icon: VideoCameraIcon },
   ];
+
+  if (!aiEnabled) {
+    return (
+      <div className="p-4 sm:p-6 lg:p-8 max-w-[1400px] mx-auto">
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-center space-y-2">
+          <p className="text-xs font-semibold uppercase tracking-widest text-amber-600">
+            Platform Administration
+          </p>
+          <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+            AI Studio &amp; Valuation Tools Paused
+          </h2>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            AI generation &amp; valuation tools are currently disabled by Super Admin feature governance.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-[1400px] mx-auto">
@@ -51,9 +73,9 @@ const AgentAITools: React.FC = () => {
           ))}
         </div>
         <div className="p-5 sm:p-6">
-          {activeTab === 'descGen' && <DescriptionGenerator />}
-          {activeTab === 'priceRec' && <PricingRecommender />}
-          {activeTab === 'contentAnalyzer' && <ContentAnalyzer />}
+          {activeTab === 'descGen' && <DescriptionGenerator aiModel={aiModel} />}
+          {activeTab === 'priceRec' && <PricingRecommender aiModel={aiModel} />}
+          {activeTab === 'contentAnalyzer' && <ContentAnalyzer aiModel={aiModel} />}
           {activeTab === 'imageGen' && <ImageGenerator />}
           {activeTab === 'videoGen' && <VideoGenerator />}
         </div>
@@ -72,7 +94,7 @@ const pricingRecommenderSchema = {
   required: ['recommended_price', 'confidence_score', 'market_analysis'],
 };
 
-const DescriptionGenerator: React.FC = () => {
+const DescriptionGenerator: React.FC<{ aiModel: string }> = ({ aiModel }) => {
   const [descInputs, setDescInputs] = useState({
     title: '',
     type: PropertyType.APARTMENT,
@@ -102,7 +124,7 @@ const DescriptionGenerator: React.FC = () => {
                 - Key Features: ${descInputs.beds} bed, ${descInputs.baths} bath, ${descInputs.area} sqm
                 - Top Amenities: ${descInputs.amenities}
                 - Neighborhood Highlights: ${descInputs.neighborhood}`;
-      const result = await ai.models.generateContent({ model: 'gemini-4-hydrogen', contents: prompt });
+      const result = await ai.models.generateContent({ model: aiModel, contents: prompt });
       setGeneratedDesc(result.text || '');
     } catch {
       setGeneratedDesc(
@@ -158,7 +180,7 @@ const DescriptionGenerator: React.FC = () => {
   );
 };
 
-const PricingRecommender: React.FC = () => {
+const PricingRecommender: React.FC<{ aiModel: string }> = ({ aiModel }) => {
   const [priceInputs, setPriceInputs] = useState({
     type: PropertyType.APARTMENT,
     location: 'Sandton, Johannesburg',
@@ -185,7 +207,7 @@ const PricingRecommender: React.FC = () => {
                 - Size: ${priceInputs.beds} beds, ${priceInputs.baths} baths, ${priceInputs.area} sqm
                 - Condition: ${priceInputs.condition}`;
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: aiModel,
         contents: prompt,
         config: { responseMimeType: 'application/json', responseSchema: pricingRecommenderSchema },
       });
@@ -256,7 +278,7 @@ const PricingRecommender: React.FC = () => {
   );
 };
 
-const ContentAnalyzer: React.FC = () => {
+const ContentAnalyzer: React.FC<{ aiModel: string }> = ({ aiModel }) => {
   const [file, setFile] = useState<File | null>(null);
   const [filePreview, setFilePreview] = useState<string | null>(null);
   const [fileType, setFileType] = useState<'image' | 'video' | null>(null);
@@ -358,7 +380,7 @@ const ContentAnalyzer: React.FC = () => {
         frames.forEach((frame) => contentParts.push({ inlineData: { mimeType: 'image/jpeg', data: frame } }));
       }
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: aiModel,
         contents: [{ parts: contentParts }],
       });
       setAnalysis(response.text || '');

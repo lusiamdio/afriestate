@@ -11,7 +11,7 @@ type TranslationsType = typeof defaultTranslations;
 
 interface LanguageContextType {
   language: Language;
-  setLanguage: (lang: Language) => void;
+  setLanguage: (lang: Language, fromAdmin?: boolean) => void;
   t: TranslationsType;
   isTranslating: boolean;
 }
@@ -58,7 +58,12 @@ export const LanguageProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   });
   const [isTranslating, setIsTranslating] = useState(false);
 
-  const setLanguage = async (lang: Language) => {
+  const setLanguage = async (lang: Language, fromAdmin = false) => {
+      if (!fromAdmin) {
+          localStorage.setItem('language_user_override', '1');
+      } else {
+          localStorage.removeItem('language_user_override');
+      }
       if (lang === language || isTranslating) return;
 
       if (translationsCache[lang]) {
@@ -141,6 +146,19 @@ export const LanguageProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     document.documentElement.lang = language;
     document.documentElement.dir = language === Language.AR ? 'rtl' : 'ltr';
   }, [language]);
+
+  useEffect(() => {
+    const handleAdminSync = (e: Event) => {
+      const detail = (e as CustomEvent<{ defaultLanguage?: Language }>).detail;
+      if (!detail?.defaultLanguage || !Object.values(Language).includes(detail.defaultLanguage)) return;
+      const userLocked = localStorage.getItem('language_user_override') === '1';
+      if (!userLocked) {
+        setLanguage(detail.defaultLanguage, true);
+      }
+    };
+    window.addEventListener('afriestate-admin-localization-sync', handleAdminSync);
+    return () => window.removeEventListener('afriestate-admin-localization-sync', handleAdminSync);
+  }, []);
 
   const t = useMemo(() => (translationsCache[language] || defaultTranslations), [language, translationsCache]);
 

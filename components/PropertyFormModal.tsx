@@ -25,6 +25,7 @@ interface PropertyFormModalProps {
   propertyToEdit: Property | null;
   currentUser: User;
   initialListingType?: ListingType;
+  existingListingCount?: number;
 }
 
 const IMAGE_PRESETS: PresetImageOption[] = [
@@ -75,6 +76,7 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
   propertyToEdit,
   currentUser,
   initialListingType,
+  existingListingCount = 0,
 }) => {
     const [property, setProperty] = useState(emptyProperty);
     const [isGenerating, setIsGenerating] = useState(false);
@@ -171,7 +173,7 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                 Write only concise luxury copy under 120 words.
             `;
             const result = await ai.models.generateContent({
-                model: 'gemini-4-hydrogen',
+                model: settings.securityPolicies.aiModel || 'gemini-4-hydrogen',
                 contents: prompt,
             });
             setProperty(prev => ({ ...prev, description: sanitizeText(result.text || '', 1500) }));
@@ -234,8 +236,17 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
             return;
         }
         const effectiveKyc = uOverride?.kycStatus || currentUser.kycStatus || (currentUser.isVerified ? 'Approved' : 'Pending');
-        if ((settings.securityPolicies.requireKycToPublish || rolePolicy.requiresKycApproval) && effectiveKyc !== 'Approved') {
+        if (!currentUser.isSuperAdmin && (settings.securityPolicies.requireKycToPublish || rolePolicy.requiresKycApproval) && effectiveKyc !== 'Approved') {
             setFormError('KYC verification approval is required before publishing live listings.');
+            return;
+        }
+        if (!propertyToEdit && !currentUser.isSuperAdmin && existingListingCount >= rolePolicy.maxActiveListings) {
+            setFormError(`Active listing quota reached (${rolePolicy.maxActiveListings} listings for ${rolePolicy.label}).`);
+            return;
+        }
+        const isDraftPrecheck = property.status === PropertyStatus.DRAFT;
+        if (!isDraftPrecheck && (settings.securityPolicies.strictTitleDeedVerification || rolePolicy.verificationBadgeRequired) && !property.verified) {
+            setFormError('Title deed / cryptographic integrity verification is required by Platform Governance before publishing live.');
             return;
         }
 
@@ -501,15 +512,17 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                                 <button type="button" onClick={() => handleListen(property.description)} disabled={isListening || !property.description} className="p-1.5 rounded-full text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50">
                                     {isListening ? <PauseIcon className="w-4 h-4"/> : <SpeakerWaveIcon className="w-4 h-4" />}
                                 </button>
-                                <button
-                                    type="button"
-                                    onClick={handleGenerateDescription}
-                                    disabled={isGenerating}
-                                    className="text-[11px] font-bold uppercase tracking-wider bg-[#0B1F1A] text-[#C9A35D] px-3 py-1.5 rounded-lg hover:bg-emerald-900 transition-colors disabled:opacity-50 flex items-center gap-1"
-                                >
-                                    <SparklesIcon className="w-3.5 h-3.5"/>
-                                    <span>{isGenerating ? 'Drafting...' : 'Draft Description'}</span>
-                                </button>
+                                {settings.featureFlags.aiValuation !== false && (
+                                  <button
+                                      type="button"
+                                      onClick={handleGenerateDescription}
+                                      disabled={isGenerating}
+                                      className="text-[11px] font-bold uppercase tracking-wider bg-[#0B1F1A] text-[#C9A35D] px-3 py-1.5 rounded-lg hover:bg-emerald-900 transition-colors disabled:opacity-50 flex items-center gap-1"
+                                  >
+                                      <SparklesIcon className="w-3.5 h-3.5"/>
+                                      <span>{isGenerating ? 'Drafting...' : 'Draft Description'}</span>
+                                  </button>
+                                )}
                             </div>
                         </div>
                         <textarea name="description" value={property.description} onChange={handleChange} rows={3} className="w-full input" placeholder="Architectural details, views, nearby transit, security..." />

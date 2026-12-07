@@ -461,6 +461,7 @@ const App: React.FC = () => {
   const [sortOrder, setSortOrder] = useState<'recommended' | 'price_low' | 'price_high' | 'yield_high' | 'rating'>('recommended');
   const [isMobileFiltersOpen, setIsMobileFiltersOpen] = useState(false);
   const [isSuperAdminLoggedIn, setIsSuperAdminLoggedIn] = useState(false);
+  const [hasSuperAdminSession, setHasSuperAdminSession] = useState(false);
   const { t } = useTranslations();
   const { addToast } = useToast();
 
@@ -481,6 +482,7 @@ const App: React.FC = () => {
         setCurrentUser(null);
         setSessionUser(null);
         setIsSuperAdminLoggedIn(false);
+        setHasSuperAdminSession(false);
         return;
       }
 
@@ -514,6 +516,7 @@ const App: React.FC = () => {
 
       if (resolvedDbRole === 'super_admin') {
         setIsSuperAdminLoggedIn(true);
+        setHasSuperAdminSession(true);
       }
 
       const cachedPatch = getLocalUserProfilePatch(authUser.id, authUser.email);
@@ -525,6 +528,8 @@ const App: React.FC = () => {
         fullName: cachedPatch.fullName || profile?.full_name || meta.full_name || 'AfriEstate Member',
         email: profile?.email || authUser.email || '',
         role: uiRole,
+        platformRole: resolvedDbRole,
+        isSuperAdmin: resolvedDbRole === 'super_admin',
         phone: cachedPatch.phone ?? profile?.phone ?? meta.phone ?? undefined,
         profilePicture: cachedPatch.profilePicture ?? profile?.profile_picture ?? undefined,
         country: cachedPatch.country ?? profile?.country ?? meta.country ?? undefined,
@@ -661,10 +666,19 @@ const App: React.FC = () => {
   useEffect(() => {
     if (!lastAction) return;
     const { type, data } = lastAction;
+    const matchesCurrentUser = Boolean(
+      currentUser &&
+        data &&
+        (currentUser.id === data.id ||
+          currentUser.username.toLowerCase() === String(data.id || '').toLowerCase() ||
+          (currentUser.email &&
+            data.email &&
+            currentUser.email.toLowerCase() === String(data.email).toLowerCase()))
+    );
 
     switch (type) {
       case "suspend": {
-        if (currentUser && (currentUser.username === data.id || currentUser.email === data.email)) {
+        if (matchesCurrentUser) {
           addToast("Your account has been suspended by the administrator.", "error");
           setCurrentUser(null);
         } else {
@@ -673,7 +687,7 @@ const App: React.FC = () => {
         break;
       }
       case "freeze_wallet": {
-        if (currentUser && (currentUser.username === data.id || currentUser.email === data.email)) {
+        if (matchesCurrentUser) {
           addToast("Your sovereign wallet has been frozen by administration.", "error");
           setCurrentUser(prev => prev ? { ...prev, isWalletFrozen: true } : null);
         } else {
@@ -682,18 +696,50 @@ const App: React.FC = () => {
         break;
       }
       case "kyc_audit": {
-        if (currentUser && (currentUser.username === data.id || currentUser.email === data.email)) {
+        if (matchesCurrentUser) {
           addToast("Sovereign KYC biometric audit scheduled. Account restricted.", "warn");
           setCurrentUser(prev => prev ? { ...prev, kycStatus: "Flagged", status: "Restricted" } : null);
         }
         break;
       }
       case "approve_verification": {
-        if (currentUser && (currentUser.username === data.id || currentUser.email === data.email)) {
+        if (matchesCurrentUser) {
           addToast("Congratulations! Your biometrics have been approved by administration.", "success");
-          setCurrentUser(prev => prev ? { ...prev, status: "Active", kycStatus: "Approved" } : null);
+          setCurrentUser(prev => prev ? { ...prev, status: "Active", kycStatus: "Approved", isVerified: true } : null);
         } else {
           addToast(`KYC biometrics cleared for ${data.name}.`, "success");
+        }
+        break;
+      }
+      case "role_changed": {
+        if (matchesCurrentUser && data?.role) {
+          const nextUiRole: User['role'] =
+            data.role === 'investor'
+              ? 'investor'
+              : ['agent', 'hotel_manager', 'developer', 'agency'].includes(data.role)
+              ? 'agent'
+              : 'user';
+          setCurrentUser(prev => prev ? { ...prev, role: nextUiRole, platformRole: data.role } : null);
+          addToast(`Your platform role was updated to ${data.role} by Super Admin.`, "info");
+        }
+        break;
+      }
+      case "user_override_updated": {
+        if (matchesCurrentUser && data) {
+          if (data.status === 'Suspended' && !currentUser?.isSuperAdmin) {
+            setCurrentUser(null);
+          } else {
+            setCurrentUser(prev =>
+              prev
+                ? {
+                    ...prev,
+                    ...(data.status ? { status: data.status } : {}),
+                    ...(data.kycStatus ? { kycStatus: data.kycStatus, isVerified: data.kycStatus === 'Approved' } : {}),
+                    ...(data.isWalletFrozen !== undefined ? { isWalletFrozen: data.isWalletFrozen } : {}),
+                  }
+                : null
+            );
+          }
         }
         break;
       }
@@ -832,17 +878,18 @@ const App: React.FC = () => {
 
   const effectiveUserRoleKey = ((currentUserOverride?.role || currentUser?.role || 'user') as SovereignRoleKey);
   const effectiveRolePolicy = roleControls[effectiveUserRoleKey] || roleControls.user;
+  const isSuperAdminSession = Boolean(currentUser?.isSuperAdmin || hasSuperAdminSession || isSuperAdminLoggedIn);
 
   useEffect(() => {
     if (!currentUser) return;
-    if (currentUserOverride?.status === 'Suspended' || effectiveRolePolicy?.canLogin === false) {
+    if (!isSuperAdminSession && (currentUserOverride?.status === 'Suspended' || effectiveRolePolicy?.canLogin === false)) {
       addToast('Account access has been suspended by Platform Administration.', 'error');
       setCurrentUser(null);
       if (['dashboard', 'seeker-dashboard', 'agent-platform', 'investor-platform'].includes(page)) {
         navigateToPage('home');
       }
     }
-  }, [currentUser, currentUserOverride?.status, effectiveRolePolicy?.canLogin, addToast]);
+  }, [currentUser, isSuperAdminSession, currentUserOverride?.status, effectiveRolePolicy?.canLogin, addToast]);
 
   // Data Fetching and Initial Setup
   useEffect(() => {
@@ -934,6 +981,10 @@ const App: React.FC = () => {
   const governedProperties = useMemo(() => {
     return applyListingOverrides(allProperties);
   }, [allProperties, applyListingOverrides]);
+
+  const governedInvestmentProperties = useMemo(() => {
+    return governedProperties.filter(p => p.listingType === ListingType.FOR_INVESTMENT);
+  }, [governedProperties]);
 
   // Centralized Filtering & Sorting Logic (operates on Super Admin governed properties)
   useEffect(() => {
@@ -1248,7 +1299,12 @@ const App: React.FC = () => {
   };
   
   const withRoleGate = (property: Property, action: (p: Property) => void) => {
-      if (property.listingType === ListingType.FOR_INVESTMENT && currentUser?.role === 'user') {
+      if (
+        property.listingType === ListingType.FOR_INVESTMENT &&
+        currentUser &&
+        !isSuperAdminSession &&
+        !effectiveRolePolicy.canAccessInvestmentDesk
+      ) {
           setIsUpgradeToInvestorModalOpen(true);
       } else {
           action(property);
@@ -1257,7 +1313,13 @@ const App: React.FC = () => {
 
   const withIdRoleGate = (propertyId: string, action: (id: string) => void) => {
       const property = [...allProperties, ...investmentProperties].find(p => p.id === propertyId);
-      if (property && property.listingType === ListingType.FOR_INVESTMENT && currentUser?.role === 'user') {
+      if (
+        property &&
+        property.listingType === ListingType.FOR_INVESTMENT &&
+        currentUser &&
+        !isSuperAdminSession &&
+        !effectiveRolePolicy.canAccessInvestmentDesk
+      ) {
           setIsUpgradeToInvestorModalOpen(true);
       } else {
           action(propertyId);
@@ -1374,6 +1436,7 @@ const App: React.FC = () => {
     setSessionUser(null);
     setPendingAuthRedirect(null);
     setIsSuperAdminLoggedIn(false);
+    setHasSuperAdminSession(false);
     setSavedPropertyIds(new Set());
     setTourRequests([]);
     setSavedSearches([]);
@@ -1398,6 +1461,7 @@ const App: React.FC = () => {
 
   const canCurrentUserPublish = (): boolean => {
     if (!currentUser) return false;
+    if (isSuperAdminSession) return true;
     if (currentUserOverride?.status === 'Suspended' || currentUserOverride?.status === 'Restricted') {
       addToast('Your account is restricted by Platform Administration.', 'error');
       return false;
@@ -1839,6 +1903,7 @@ const App: React.FC = () => {
               onSelectHotelManager={() => navigateToPage('hotel-registration')}
               onSuperAdminLogin={() => {
                 setIsSuperAdminLoggedIn(true);
+                setHasSuperAdminSession(true);
                 setPendingAuthRedirect(null);
                 navigateToPage('home');
               }}
@@ -1955,6 +2020,7 @@ const App: React.FC = () => {
             />
           );
       case 'book-flights':
+          if (!flags.flights) return renderPausedModuleNotice('Flights & Global Airfare');
           return (
             <BookFlightsPage
               currentUser={currentUser}
@@ -2059,7 +2125,9 @@ const App: React.FC = () => {
               user={currentUser}
               isAuthLoading={isAuthLoading}
               allProperties={governedProperties}
-              investmentProperties={investmentProperties}
+              investmentProperties={governedInvestmentProperties}
+              canOpenSuperAdmin={isSuperAdminSession}
+              onOpenSuperAdmin={() => setIsSuperAdminLoggedIn(true)}
               tourRequests={tourRequests}
               receivedInquiries={receivedInquiries}
               savedSearches={savedSearches}
@@ -2170,14 +2238,22 @@ const App: React.FC = () => {
                           </div>
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4 items-stretch">
-                          {CATEGORIES.map((category, idx) => {
-                              const lifestyleMedia = [
-                                { image: '/images/841376502.webp', actionLabel: 'Browse Short Stays', onClick: () => scrollToSection('book-a-stay') },
-                                { image: '/images/2a47542b078d54560485a1e72a5373aa9c3a4a48-800x535.avif', actionLabel: 'Explore Vehicles', onClick: () => scrollToSection('rent-a-car') },
-                                { image: '/images/getlstd-property-photo.jpg', actionLabel: 'Discover Retreats', onClick: () => scrollToSection('find-wellness') },
-                                { image: '/images/2ec34ce4ca57aef13fc8b3239a99345e.jpg', actionLabel: 'Search Long-Term', onClick: () => scrollToSection('long-term-stays') },
-                                { image: '/images/book_flights_africa.jpg', actionLabel: 'Search Flights', onClick: () => scrollToSection('book-flights') },
-                              ][idx] || { image: '/images/383842941.jpg', actionLabel: 'Explore', onClick: () => scrollToSection('home', 'all-listings') };
+                          {CATEGORIES.filter((category) => {
+                            if (category.titleKey === 'shortTermStays') return flags.shortStays;
+                            if (category.titleKey === 'transportRentals') return flags.transport;
+                            if (category.titleKey === 'wellnessRetreats') return flags.wellness;
+                            if (category.titleKey === 'longTermRentals') return flags.longTerm;
+                            if (category.titleKey === 'bookFlights') return flags.flights;
+                            return true;
+                          }).map((category, idx) => {
+                              const mediaByKey: Record<string, { image: string; actionLabel: string; onClick: () => void }> = {
+                                shortTermStays: { image: '/images/841376502.webp', actionLabel: 'Browse Short Stays', onClick: () => scrollToSection('book-a-stay') },
+                                transportRentals: { image: '/images/2a47542b078d54560485a1e72a5373aa9c3a4a48-800x535.avif', actionLabel: 'Explore Vehicles', onClick: () => scrollToSection('rent-a-car') },
+                                wellnessRetreats: { image: '/images/getlstd-property-photo.jpg', actionLabel: 'Discover Retreats', onClick: () => scrollToSection('find-wellness') },
+                                longTermRentals: { image: '/images/2ec34ce4ca57aef13fc8b3239a99345e.jpg', actionLabel: 'Search Long-Term', onClick: () => scrollToSection('long-term-stays') },
+                                bookFlights: { image: '/images/book_flights_africa.jpg', actionLabel: 'Search Flights', onClick: () => scrollToSection('book-flights') },
+                              };
+                              const lifestyleMedia = mediaByKey[category.titleKey] || { image: '/images/383842941.jpg', actionLabel: 'Explore', onClick: () => scrollToSection('home', 'all-listings') };
 
                               return (
                                 <CategoryCard
@@ -2472,7 +2548,7 @@ const App: React.FC = () => {
                   {currentUser && savedProperties.length > 0 && 
                       <PersonalizedMatches 
                           savedProperties={savedProperties}
-                          allProperties={allProperties}
+                          allProperties={governedProperties}
                           currentUser={currentUser}
                           onSaveToggle={handleSaveToggle}
                           savedPropertyIds={savedPropertyIds}
@@ -2493,7 +2569,7 @@ const App: React.FC = () => {
                   {targetPropertyForSimilar && 
                       <RecommendedProperties
                           targetProperty={targetPropertyForSimilar}
-                          allProperties={allProperties}
+                          allProperties={governedProperties}
                           currentUser={currentUser}
                           onSaveToggle={handleSaveToggle}
                           savedPropertyIds={savedPropertyIds}
@@ -2511,7 +2587,7 @@ const App: React.FC = () => {
 
                   <FinancialServices 
                     onOpenMortgageCalculator={() => {
-                      const target = allProperties.find(p => p.listingType === ListingType.SALE) || allProperties[0];
+                      const target = governedProperties.find(p => p.listingType === ListingType.SALE) || governedProperties[0];
                       if (target) handleOpenCalculator(target);
                     }}
                     onExploreRentals={() => {
@@ -2713,6 +2789,8 @@ const App: React.FC = () => {
               setActiveTab('saved');
               scrollToSection('home', 'all-listings');
             }}
+            canOpenSuperAdmin={isSuperAdminSession}
+            onOpenSuperAdmin={() => setIsSuperAdminLoggedIn(true)}
           />
           <main className="flex-grow">
             {renderPage()}
@@ -2768,6 +2846,7 @@ const App: React.FC = () => {
           propertyToEdit={propertyToEdit}
           currentUser={currentUser}
           initialListingType={propertyFormInitialListingType}
+          existingListingCount={allProperties.filter(p => p.agent.name === currentUser.username).length}
         />
       )}
       {currentUser && (

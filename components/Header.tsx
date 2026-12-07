@@ -40,6 +40,8 @@ interface HeaderProps {
   savedCount?: number;
   onSavedClick?: () => void;
   onMessagesClick?: () => void;
+  canOpenSuperAdmin?: boolean;
+  onOpenSuperAdmin?: () => void;
 }
 
 const Header: React.FC<HeaderProps> = (props) => {
@@ -72,7 +74,9 @@ const Header: React.FC<HeaderProps> = (props) => {
     onPricingClick,
     savedCount = 0,
     onSavedClick,
-    onMessagesClick
+    onMessagesClick,
+    canOpenSuperAdmin = false,
+    onOpenSuperAdmin
   } = props;
 
   const [isCurrencyOpen, setIsCurrencyOpen] = useState(false);
@@ -178,7 +182,7 @@ const Header: React.FC<HeaderProps> = (props) => {
               Wellness
             </button>
           )}
-          {onFlightsClick && (
+          {flags.flights && onFlightsClick && (
             <button
               type="button"
               onClick={onFlightsClick}
@@ -311,6 +315,17 @@ const Header: React.FC<HeaderProps> = (props) => {
             </button>
           )}
 
+          {canOpenSuperAdmin && onOpenSuperAdmin && (
+            <button
+              type="button"
+              onClick={onOpenSuperAdmin}
+              className="px-3 py-2 bg-[#0B1F1A] hover:bg-emerald-900 text-[#C9A35D] border border-[#C9A35D]/50 text-xs font-bold rounded-xl transition whitespace-nowrap"
+              title="Open Super Admin Command Centre"
+            >
+              Admin Console
+            </button>
+          )}
+
           {/* Primary CTA: List Property */}
           <button 
             onClick={currentUser ? onListPropertyClick : onSignUpClick} 
@@ -378,7 +393,7 @@ const Header: React.FC<HeaderProps> = (props) => {
             >
               Invest &amp; High-Yield Deals
             </button>
-            {onFlightsClick && (
+            {flags.flights && onFlightsClick && (
               <button
                 onClick={() => { onFlightsClick(); setIsMobileMenuOpen(false); }}
                 className="block w-full text-left py-1.5 text-slate-700 dark:text-slate-200"
@@ -435,6 +450,15 @@ const Header: React.FC<HeaderProps> = (props) => {
               Contact Desk
             </button>
           </nav>
+          {canOpenSuperAdmin && onOpenSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => { onOpenSuperAdmin(); setIsMobileMenuOpen(false); }}
+              className="w-full py-2.5 px-3 rounded-xl bg-[#0B1F1A] text-[#C9A35D] border border-[#C9A35D]/50 text-center text-xs font-bold"
+            >
+              Open Super Admin Console
+            </button>
+          )}
           {!currentUser && (
             <button
               onClick={() => { onLoginClick(); setIsMobileMenuOpen(false); }}

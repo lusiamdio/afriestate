@@ -1,7 +1,9 @@
 import express from 'express';
 import crypto from 'crypto';
+import dns from 'dns/promises';
 import fs from 'fs';
 import http from 'http';
+import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -120,6 +122,7 @@ const SUPABASE_URL =
 const SUPABASE_ANON_KEY =
   (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim() ||
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpiZHlrdWlieHhxcnZkZ2FveGV0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzcyNDA5MTQsImV4cCI6MjA5MjgxNjkxNH0.Hp6ILAE7WMKIC7U1e4yaRkz9U9x1Sez-MyQW7upDgbk';
+const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 
 function sanitizeUpstreamErrorMessage(rawMessage: unknown, fallback = 'Upstream request failed.'): string {
   const text = typeof rawMessage === 'string' && rawMessage.trim() ? rawMessage.trim() : fallback;
@@ -129,51 +132,84 @@ function sanitizeUpstreamErrorMessage(rawMessage: unknown, fallback = 'Upstream 
     .slice(0, 400);
 }
 
+async function verifyBearerSession(
+  req: express.Request
+): Promise<{ user: any; accessToken: string } | null> {
+  const authHeader = String(req.headers.authorization || '').trim();
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  const token = match?.[1]?.trim();
+  if (!token || token.length < 20) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const verifyRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${token}`,
+      },
+      signal: controller.signal,
+    });
+    if (!verifyRes.ok) return null;
+    const userJson: any = await verifyRes.json();
+    if (!userJson?.id) return null;
+    return { user: userJson, accessToken: token };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function isVerifiedSuperAdmin(user: any, accessToken?: string): Promise<boolean> {
+  if (!user?.id) return false;
+  if (String(user?.app_metadata?.role || '').toLowerCase() === 'super_admin') {
+    return true;
+  }
+  const tokenToUse = SUPABASE_SERVICE_ROLE_KEY || accessToken || '';
+  if (!tokenToUse) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6_000);
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/profiles?id=eq.${encodeURIComponent(String(user.id))}&select=role&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${tokenToUse}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      }
+    );
+    if (!res.ok) return false;
+    const rows: any = await res.json();
+    return Array.isArray(rows) && String(rows[0]?.role || '').toLowerCase() === 'super_admin';
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function requireAuthenticatedUser(
   req: express.Request,
   res: express.Response,
   next: express.NextFunction
 ) {
   try {
-    const authHeader = String(req.headers.authorization || '').trim();
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    const token = match?.[1]?.trim();
-    if (!token || token.length < 20) {
+    const verified = await verifyBearerSession(req);
+    if (!verified) {
       return res.status(401).json({
         ok: false,
-        error: 'Authentication required. Please sign in to access financial and account operations.',
+        error: 'Authentication required. Please sign in to access protected account operations.',
       });
     }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8_000);
-    try {
-      const verifyRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/user`, {
-        method: 'GET',
-        headers: {
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${token}`,
-        },
-        signal: controller.signal,
-      });
-      if (!verifyRes.ok) {
-        return res.status(401).json({
-          ok: false,
-          error: 'Session expired or invalid. Please sign in again.',
-        });
-      }
-      const userJson: any = await verifyRes.json();
-      if (!userJson?.id) {
-        return res.status(401).json({
-          ok: false,
-          error: 'Unable to verify authenticated user session.',
-        });
-      }
-      (req as any).authUser = userJson;
-      return next();
-    } finally {
-      clearTimeout(timer);
-    }
+    (req as any).authUser = verified.user;
+    (req as any).authToken = verified.accessToken;
+    return next();
   } catch {
     return res.status(401).json({
       ok: false,
@@ -222,6 +258,9 @@ app.use('/api/travel', createRateLimiter('travel', 120));
 app.use('/api/neighborhood', createRateLimiter('neighborhood', 120));
 app.use('/api/web3', createRateLimiter('web3', 90));
 app.use('/api/integrations', createRateLimiter('integrations', 60));
+app.use('/api/compliance', createRateLimiter('compliance', 40));
+app.use('/api/privacy', createRateLimiter('privacy', 60));
+app.use('/api/security', createRateLimiter('security', 60));
 
 // Enable JSON parsing with large body support for image/video base64 frames
 app.use(express.json({ limit: '25mb' }));
@@ -7147,6 +7186,659 @@ app.post('/api/payments/settle', async (req, res) => {
   } catch (error: any) {
     console.error('[API /api/payments/settle error]:', error);
     res.status(500).json({ error: error?.message || 'Payment settlement failed.' });
+  }
+});
+
+// 5d. Core Health, POPIA Statutory Compliance, Privacy Consent & Security Validation Backend
+const ALLOWED_COMPLIANCE_FRAMEWORKS = new Set(['POPIA', 'GDPR', 'DataProtection', 'Privacy']);
+const ALLOWED_COMPLIANCE_REQUEST_TYPES = new Set([
+  'access_export',
+  'rectification',
+  'erasure',
+  'objection',
+  'consent_withdrawal',
+]);
+const ALLOWED_COMPLIANCE_STATUSES = new Set(['Submitted', 'In Review', 'Fulfilled', 'Rejected']);
+
+function sanitizeComplianceInput(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function parseCookieHeaderMap(rawCookieHeader: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (typeof rawCookieHeader !== 'string' || !rawCookieHeader.trim()) return out;
+  for (const part of rawCookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+function isDisallowedPrivateOrLocalIp(ip: string): boolean {
+  const cleaned = ip.trim().toLowerCase();
+  if (!cleaned) return true;
+  if (net.isIPv4(cleaned)) {
+    const parts = cleaned.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    if (parts[0] === 0 || parts[0] === 10 || parts[0] === 127) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+    if (parts[0] >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(cleaned)) {
+    if (
+      cleaned === '::' ||
+      cleaned === '::1' ||
+      cleaned.startsWith('fe80:') ||
+      cleaned.startsWith('fc') ||
+      cleaned.startsWith('fd') ||
+      cleaned.startsWith('::ffff:127.') ||
+      cleaned.startsWith('::ffff:10.') ||
+      cleaned.startsWith('::ffff:169.254.') ||
+      cleaned.startsWith('::ffff:192.168.')
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'afriestate-api',
+    status: 'healthy',
+    timestamp: new Date().toISOString(),
+    uptimeSeconds: Math.round(process.uptime()),
+  });
+});
+
+app.post('/api/compliance/requests', async (req, res) => {
+  try {
+    const cleanEmail = sanitizeComplianceInput(req.body?.requesterEmail, 140).toLowerCase();
+    const cleanName = sanitizeComplianceInput(req.body?.requesterName, 120);
+    const framework = String(req.body?.framework || 'POPIA').trim();
+    const requestType = String(req.body?.requestType || 'access_export').trim();
+    const cleanDetails = sanitizeComplianceInput(req.body?.details, 1200);
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ ok: false, error: 'A valid email address is required for compliance correspondence.' });
+    }
+    if (!ALLOWED_COMPLIANCE_FRAMEWORKS.has(framework)) {
+      return res.status(400).json({ ok: false, error: 'Unsupported regulatory framework.' });
+    }
+    if (!ALLOWED_COMPLIANCE_REQUEST_TYPES.has(requestType)) {
+      return res.status(400).json({ ok: false, error: 'Unsupported statutory request classification.' });
+    }
+
+    const session = await verifyBearerSession(req);
+    const verifiedUserId = session?.user?.id ? String(session.user.id) : null;
+    const referenceCode = `AE-${framework.toUpperCase().slice(0, 4)}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const resolvedDetails = `[Ref: ${referenceCode}] ${cleanDetails || `${framework} formal ${requestType} request`}`.slice(0, 1200);
+
+    const insertPayload = {
+      user_id: verifiedUserId,
+      requester_email: cleanEmail,
+      requester_name: cleanName || null,
+      framework,
+      request_type: requestType,
+      details: resolvedDetails,
+      status: 'Submitted',
+    };
+
+    const bearerForInsert = SUPABASE_SERVICE_ROLE_KEY || session?.accessToken || SUPABASE_ANON_KEY;
+    const returnMode = SUPABASE_SERVICE_ROLE_KEY || session?.accessToken ? 'return=representation' : 'return=minimal';
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    let dbRes: Response;
+    try {
+      dbRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/compliance_requests`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${bearerForInsert}`,
+          Prefer: returnMode,
+        },
+        body: JSON.stringify(insertPayload),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!dbRes.ok) {
+      const errText = await dbRes.text().catch(() => '');
+      return res.status(502).json({
+        ok: false,
+        error: sanitizeUpstreamErrorMessage(errText, 'Unable to record compliance request in the statutory ledger.'),
+      });
+    }
+
+    let insertedRow: any = null;
+    if (returnMode === 'return=representation') {
+      const rows = await dbRes.json().catch(() => null);
+      if (Array.isArray(rows) && rows[0]) insertedRow = rows[0];
+    }
+
+    return res.status(201).json({
+      ok: true,
+      id: insertedRow?.id || null,
+      referenceCode,
+      framework,
+      requestType,
+      status: 'Submitted',
+      submittedAt: insertedRow?.created_at || new Date().toISOString(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Unable to submit statutory compliance request.',
+    });
+  }
+});
+
+app.get('/api/compliance/requests', requireAuthenticatedUser, async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    const accessToken = String((req as any).authToken || '');
+    const isAdmin = await isVerifiedSuperAdmin(authUser, accessToken);
+    const bearer = SUPABASE_SERVICE_ROLE_KEY || accessToken;
+    const apiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+
+    const baseQuery = `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/compliance_requests?select=id,user_id,requester_email,requester_name,framework,request_type,details,status,handled_by,resolved_at,created_at,updated_at&order=created_at.desc&limit=100`;
+    const scopedQuery = isAdmin
+      ? baseQuery
+      : `${baseQuery}&user_id=eq.${encodeURIComponent(String(authUser.id))}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    let dbRes: Response;
+    try {
+      dbRes = await fetch(scopedQuery, {
+        method: 'GET',
+        headers: {
+          apikey: apiKey,
+          Authorization: `Bearer ${bearer}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!dbRes.ok) {
+      const errText = await dbRes.text().catch(() => '');
+      return res.status(502).json({
+        ok: false,
+        error: sanitizeUpstreamErrorMessage(errText, 'Failed to load compliance requests.'),
+      });
+    }
+
+    const rows = await dbRes.json().catch(() => []);
+    return res.json({
+      ok: true,
+      scope: isAdmin ? 'admin' : 'user',
+      requests: Array.isArray(rows) ? rows : [],
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Failed to fetch compliance requests.' });
+  }
+});
+
+app.patch('/api/compliance/requests/:id', requireAuthenticatedUser, async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    const accessToken = String((req as any).authToken || '');
+    const isAdmin = await isVerifiedSuperAdmin(authUser, accessToken);
+    if (!isAdmin) {
+      return res.status(403).json({ ok: false, error: 'Super Admin clearance is required to update statutory compliance requests.' });
+    }
+
+    const requestId = String(req.params.id || '').trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) {
+      return res.status(400).json({ ok: false, error: 'Valid compliance request UUID is required.' });
+    }
+
+    const nextStatus = String(req.body?.status || '').trim();
+    if (!ALLOWED_COMPLIANCE_STATUSES.has(nextStatus)) {
+      return res.status(400).json({ ok: false, error: 'Invalid compliance status.' });
+    }
+
+    const patchPayload: Record<string, any> = {
+      status: nextStatus,
+      handled_by: authUser.id,
+      resolved_at: nextStatus === 'Fulfilled' || nextStatus === 'Rejected' ? new Date().toISOString() : null,
+      updated_at: new Date().toISOString(),
+    };
+
+    const bearer = SUPABASE_SERVICE_ROLE_KEY || accessToken;
+    const apiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    let dbRes: Response;
+    try {
+      dbRes = await fetch(
+        `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/compliance_requests?id=eq.${encodeURIComponent(requestId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: apiKey,
+            Authorization: `Bearer ${bearer}`,
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify(patchPayload),
+          signal: controller.signal,
+        }
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!dbRes.ok) {
+      const errText = await dbRes.text().catch(() => '');
+      return res.status(502).json({
+        ok: false,
+        error: sanitizeUpstreamErrorMessage(errText, 'Failed to update compliance request.'),
+      });
+    }
+
+    const rows = await dbRes.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(404).json({ ok: false, error: 'Compliance request not found.' });
+    }
+
+    return res.json({ ok: true, request: rows[0] });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Unable to update compliance request.' });
+  }
+});
+
+const PRIVACY_CONSENT_COOKIE = 'afriestate_privacy_consent';
+
+app.get('/api/privacy/consent', async (req, res) => {
+  try {
+    const session = await verifyBearerSession(req);
+    if (session?.user?.id) {
+      const bearer = SUPABASE_SERVICE_ROLE_KEY || session.accessToken;
+      const apiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5_000);
+      try {
+        const dbRes = await fetch(
+          `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/privacy_consents?user_id=eq.${encodeURIComponent(String(session.user.id))}&order=updated_at.desc&limit=1`,
+          {
+            method: 'GET',
+            headers: {
+              apikey: apiKey,
+              Authorization: `Bearer ${bearer}`,
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          }
+        );
+        if (dbRes.ok) {
+          const rows = await dbRes.json().catch(() => []);
+          if (Array.isArray(rows) && rows[0]) {
+            return res.json({
+              ok: true,
+              recorded: true,
+              source: 'database',
+              consent: {
+                essential: true,
+                analytics: Boolean(rows[0].analytics),
+                marketing: Boolean(rows[0].marketing),
+                personalization: Boolean(rows[0].personalization),
+                consentVersion: rows[0].consent_version || '2026.1',
+                policySlug: rows[0].policy_slug || 'popia',
+                updatedAt: rows[0].updated_at || rows[0].created_at,
+              },
+            });
+          }
+        }
+      } catch {
+        // Fall through to cookie / default when privacy_consents table is not yet provisioned
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const cookies = parseCookieHeaderMap(req.headers.cookie);
+    if (cookies[PRIVACY_CONSENT_COOKIE]) {
+      try {
+        const parsed = JSON.parse(decodeURIComponent(cookies[PRIVACY_CONSENT_COOKIE]));
+        return res.json({
+          ok: true,
+          recorded: true,
+          source: 'cookie',
+          consent: {
+            essential: true,
+            analytics: Boolean(parsed?.analytics),
+            marketing: Boolean(parsed?.marketing),
+            personalization: Boolean(parsed?.personalization),
+            consentVersion: sanitizeComplianceInput(parsed?.consentVersion, 24) || '2026.1',
+            policySlug: sanitizeComplianceInput(parsed?.policySlug, 32) || 'popia',
+            updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+          },
+        });
+      } catch {
+        // Ignore malformed cookie
+      }
+    }
+
+    return res.json({
+      ok: true,
+      recorded: false,
+      source: 'default',
+      consent: {
+        essential: true,
+        analytics: false,
+        marketing: false,
+        personalization: false,
+        consentVersion: '2026.1',
+        policySlug: 'popia',
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Unable to load privacy consent preferences.' });
+  }
+});
+
+app.post('/api/privacy/consent', async (req, res) => {
+  try {
+    const analytics = Boolean(req.body?.analytics);
+    const marketing = Boolean(req.body?.marketing);
+    const personalization = Boolean(req.body?.personalization);
+    const consentVersion = sanitizeComplianceInput(req.body?.consentVersion, 24) || '2026.1';
+    const policySlugRaw = String(req.body?.policySlug || 'popia').trim();
+    const policySlug = ['privacy-policy', 'data-protection', 'popia'].includes(policySlugRaw)
+      ? policySlugRaw
+      : 'popia';
+    const updatedAt = new Date().toISOString();
+
+    const session = await verifyBearerSession(req);
+    const verifiedUserId = session?.user?.id ? String(session.user.id) : null;
+    const consentToken = crypto.randomBytes(12).toString('hex');
+
+    let persistedToDatabase = false;
+    if (verifiedUserId) {
+      const bearer = SUPABASE_SERVICE_ROLE_KEY || session!.accessToken;
+      const apiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5_000);
+      try {
+        const dbRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/privacy_consents?on_conflict=user_id`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: apiKey,
+            Authorization: `Bearer ${bearer}`,
+            Prefer: 'resolution=merge-duplicates,return=minimal',
+          },
+          body: JSON.stringify({
+            user_id: verifiedUserId,
+            consent_token: consentToken,
+            essential: true,
+            analytics,
+            marketing,
+            personalization,
+            consent_version: consentVersion,
+            policy_slug: policySlug,
+            updated_at: updatedAt,
+          }),
+          signal: controller.signal,
+        });
+        persistedToDatabase = dbRes.ok;
+      } catch {
+        persistedToDatabase = false;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const consentPayload = {
+      essential: true,
+      analytics,
+      marketing,
+      personalization,
+      consentVersion,
+      policySlug,
+      updatedAt,
+    };
+
+    const cookieVal = encodeURIComponent(JSON.stringify(consentPayload));
+    const isHttps = req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+    res.setHeader(
+      'Set-Cookie',
+      `${PRIVACY_CONSENT_COOKIE}=${cookieVal}; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax${isHttps ? '; Secure' : ''}`
+    );
+
+    return res.json({
+      ok: true,
+      persistedToDatabase,
+      consent: consentPayload,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Unable to save privacy consent preferences.' });
+  }
+});
+
+const DISPOSABLE_EMAIL_DOMAINS_SERVER = new Set([
+  'mailinator.com',
+  'tempmail.com',
+  '10minutemail.com',
+  'guerrillamail.com',
+  'yopmail.com',
+  'trashmail.com',
+  'sharklasers.com',
+  'dispostable.com',
+]);
+
+app.post('/api/security/validate-email', async (req, res) => {
+  try {
+    const email = sanitizeComplianceInput(req.body?.email, 254).toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ ok: false, valid: false, reason: 'Invalid email address syntax.' });
+    }
+    const domain = email.split('@')[1] || '';
+    if (DISPOSABLE_EMAIL_DOMAINS_SERVER.has(domain)) {
+      return res.json({
+        ok: true,
+        valid: false,
+        disposable: true,
+        domain,
+        mxFound: false,
+        reason: 'Disposable email domains are blocked.',
+      });
+    }
+
+    let mxRecords: Array<{ exchange: string; priority: number }> = [];
+    let mxFound = false;
+    try {
+      const mxPromise = dns.resolveMx(domain);
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('DNS lookup timed out')), 4_000)
+      );
+      const resolved = await Promise.race([mxPromise, timeoutPromise]);
+      if (Array.isArray(resolved) && resolved.length > 0) {
+        mxRecords = resolved.slice(0, 5).map((r) => ({ exchange: r.exchange, priority: r.priority }));
+        mxFound = true;
+      }
+    } catch {
+      mxFound = false;
+    }
+
+    return res.json({
+      ok: true,
+      valid: mxFound,
+      disposable: false,
+      domain,
+      mxFound,
+      mxRecords,
+      reason: mxFound ? undefined : `No active mail exchange (MX) records found for ${domain}.`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, valid: false, error: err?.message || 'Email validation failed.' });
+  }
+});
+
+app.post('/api/security/validate-url', (req, res) => {
+  try {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim().slice(0, 1024) : '';
+    if (!rawUrl) {
+      return res.status(400).json({ ok: false, valid: false, reason: 'URL is required.' });
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return res.json({ ok: true, valid: false, reason: 'Malformed URL format.' });
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return res.json({ ok: true, valid: false, reason: 'Only HTTPS and HTTP protocols are permitted.' });
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      isDisallowedPrivateOrLocalIp(host)
+    ) {
+      return res.json({
+        ok: true,
+        valid: false,
+        ssrfBlocked: true,
+        reason: 'Private, loopback, and internal network hosts are blocked.',
+      });
+    }
+    return res.json({
+      ok: true,
+      valid: true,
+      httpsEnforced: parsed.protocol === 'https:',
+      hostname: host,
+      normalizedUrl: parsed.toString(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, valid: false, error: err?.message || 'URL validation failed.' });
+  }
+});
+
+app.post('/api/security/verify-hash', (req, res) => {
+  try {
+    const algorithm = String(req.body?.algorithm || 'sha256').toLowerCase();
+    if (algorithm !== 'sha256' && algorithm !== 'sha512') {
+      return res.status(400).json({ ok: false, error: 'Only sha256 and sha512 algorithms are supported.' });
+    }
+    const content = typeof req.body?.content === 'string' ? req.body.content : '';
+    const expectedHashRaw = typeof req.body?.expectedHash === 'string' ? req.body.expectedHash : '';
+    if (!content && !expectedHashRaw) {
+      return res.status(400).json({ ok: false, error: 'Provide content and/or expectedHash to verify.' });
+    }
+
+    const digest = crypto.createHash(algorithm).update(content, 'utf8').digest('hex');
+    let match: boolean | null = null;
+    if (expectedHashRaw.trim()) {
+      const normalizedExpected = expectedHashRaw.trim().toLowerCase().replace(/^(?:sha256|sha512)[:\s-]*/i, '');
+      const actualBuf = Buffer.from(digest, 'utf8');
+      const expectedBuf = Buffer.from(normalizedExpected, 'utf8');
+      match = actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf);
+    }
+
+    return res.json({
+      ok: true,
+      algorithm,
+      digest,
+      match,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Hash verification failed.' });
+  }
+});
+
+app.post('/api/security/check-password', async (req, res) => {
+  try {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password) {
+      return res.status(400).json({ ok: false, error: 'Password input is required.' });
+    }
+    if (password.length > 512) {
+      return res.status(400).json({ ok: false, error: 'Password exceeds maximum check length.' });
+    }
+
+    const hasLower = /[a-z]/.test(password);
+    const hasUpper = /[A-Z]/.test(password);
+    const hasDigit = /\d/.test(password);
+    const hasSymbol = /[^a-zA-Z0-9]/.test(password);
+    const charsetSize =
+      (hasLower ? 26 : 0) + (hasUpper ? 26 : 0) + (hasDigit ? 10 : 0) + (hasSymbol ? 32 : 0);
+    const entropyBits = Math.round(password.length * (charsetSize > 0 ? Math.log2(charsetSize) : 1));
+    const score = Math.min(
+      4,
+      (password.length >= 12 ? 1 : 0) +
+        (hasLower && hasUpper ? 1 : 0) +
+        (hasDigit ? 1 : 0) +
+        (hasSymbol && password.length >= 14 ? 1 : 0)
+    );
+
+    const sha1Hex = crypto.createHash('sha1').update(password, 'utf8').digest('hex').toUpperCase();
+    const prefix = sha1Hex.slice(0, 5);
+    const suffix = sha1Hex.slice(5);
+
+    let pwnedCount: number | null = null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    try {
+      const hibpRes = await fetch(`https://api.pwnedpasswords.com/range/${prefix}`, {
+        method: 'GET',
+        headers: { 'Add-Padding': 'true' },
+        signal: controller.signal,
+      });
+      if (hibpRes.ok) {
+        const body = await hibpRes.text();
+        pwnedCount = 0;
+        for (const line of body.split(/\r?\n/)) {
+          const [lineSuffix, countStr] = line.split(':');
+          if (lineSuffix && lineSuffix.trim().toUpperCase() === suffix) {
+            pwnedCount = Number(countStr?.trim()) || 1;
+            break;
+          }
+        }
+      }
+    } catch {
+      pwnedCount = null;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    return res.json({
+      ok: true,
+      length: password.length,
+      entropyBits,
+      score,
+      label: score >= 4 ? 'Strong' : score === 3 ? 'Good' : score === 2 ? 'Fair' : 'Weak',
+      compromised: pwnedCount !== null ? pwnedCount > 0 : null,
+      breachCount: pwnedCount,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Password audit failed.' });
   }
 });
 

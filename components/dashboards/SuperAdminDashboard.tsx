@@ -66,6 +66,12 @@ import { useCurrency } from '../../contexts/CurrencyContext';
 import { useTranslations } from '../../contexts/LanguageContext';
 import { useToast } from '../../contexts/ToastContext';
 import {
+  fetchAdminLiveLedgerData,
+  fetchAdminProfilesAndKyc,
+  syncAdminPropertyReviewRpc,
+  syncAdminUserGovernanceRpc,
+} from '../../lib/data';
+import {
   SEED_COMPLIANCE_CASES,
   SEED_MODERATION_REPORTS,
   SEED_TICKETS,
@@ -248,6 +254,64 @@ function inferCountryFromLocation(locationText?: string, explicitCountry?: strin
   return 'South Africa';
 }
 
+function mapDbRoleToKey(role?: string | null): SovereignRoleKey {
+  const normalized = (role || '').toLowerCase();
+  if (
+    normalized === 'user' ||
+    normalized === 'agent' ||
+    normalized === 'investor' ||
+    normalized === 'hotel_manager' ||
+    normalized === 'transport' ||
+    normalized === 'wellness' ||
+    normalized === 'developer' ||
+    normalized === 'agency'
+  ) {
+    return normalized;
+  }
+  return 'user';
+}
+
+const ADMIN_OPS_STORAGE_KEY = 'afriestate_admin_ops_v1';
+
+interface PersistedAdminOpsState {
+  customUsers: ManagedAccount[];
+  transactions: EscrowTransaction[];
+  complianceCases: ComplianceCase[];
+  moderationReports: ModerationReport[];
+  tickets: SupportTicket[];
+}
+
+function loadAdminOpsState(): PersistedAdminOpsState {
+  try {
+    const raw = localStorage.getItem(ADMIN_OPS_STORAGE_KEY);
+    if (!raw) {
+      return {
+        customUsers: [],
+        transactions: SEED_TRANSACTIONS,
+        complianceCases: SEED_COMPLIANCE_CASES,
+        moderationReports: SEED_MODERATION_REPORTS,
+        tickets: SEED_TICKETS,
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<PersistedAdminOpsState>;
+    return {
+      customUsers: Array.isArray(parsed.customUsers) ? parsed.customUsers : [],
+      transactions: Array.isArray(parsed.transactions) && parsed.transactions.length > 0 ? parsed.transactions : SEED_TRANSACTIONS,
+      complianceCases: Array.isArray(parsed.complianceCases) && parsed.complianceCases.length > 0 ? parsed.complianceCases : SEED_COMPLIANCE_CASES,
+      moderationReports: Array.isArray(parsed.moderationReports) && parsed.moderationReports.length > 0 ? parsed.moderationReports : SEED_MODERATION_REPORTS,
+      tickets: Array.isArray(parsed.tickets) && parsed.tickets.length > 0 ? parsed.tickets : SEED_TICKETS,
+    };
+  } catch {
+    return {
+      customUsers: [],
+      transactions: SEED_TRANSACTIONS,
+      complianceCases: SEED_COMPLIANCE_CASES,
+      moderationReports: SEED_MODERATION_REPORTS,
+      tickets: SEED_TICKETS,
+    };
+  }
+}
+
 function mapRoleLabelToKey(role: SovereignUser['role']): SovereignRoleKey {
   switch (role) {
     case 'Agent':
@@ -322,8 +386,14 @@ export default function SuperAdminDashboard({
   // Local display currency multiplier (1 ZAR baseline)
   const [displayCurrency, setDisplayCurrency] = useState<'ZAR' | 'USD' | 'NGN' | 'KES' | 'GHS'>('ZAR');
 
+  const initialOpsRef = React.useRef<PersistedAdminOpsState | null>(null);
+  if (!initialOpsRef.current) {
+    initialOpsRef.current = loadAdminOpsState();
+  }
+
   // Users workspace state
-  const [customUsers, setCustomUsers] = useState<ManagedAccount[]>([]);
+  const [remoteProfiles, setRemoteProfiles] = useState<ManagedAccount[]>([]);
+  const [customUsers, setCustomUsers] = useState<ManagedAccount[]>(() => initialOpsRef.current!.customUsers);
   const [roleFilter, setRoleFilter] = useState<'all' | SovereignRoleKey>('all');
   const [userSearch, setUserSearch] = useState('');
   const [selectedUserId, setSelectedUserId] = useState<string>('USR-0941');
@@ -349,13 +419,187 @@ export default function SuperAdminDashboard({
   const [selectedCountryCode, setSelectedCountryCode] = useState<string>('ZA');
 
   // Financials & Escrow state
-  const [transactions, setTransactions] = useState<EscrowTransaction[]>(SEED_TRANSACTIONS);
+  const [transactions, setTransactions] = useState<EscrowTransaction[]>(() => initialOpsRef.current!.transactions);
 
   // Compliance & Support state
-  const [complianceCases, setComplianceCases] = useState<ComplianceCase[]>(SEED_COMPLIANCE_CASES);
-  const [moderationReports, setModerationReports] = useState<ModerationReport[]>(SEED_MODERATION_REPORTS);
-  const [tickets, setTickets] = useState<SupportTicket[]>(SEED_TICKETS);
+  const [complianceCases, setComplianceCases] = useState<ComplianceCase[]>(() => initialOpsRef.current!.complianceCases);
+  const [moderationReports, setModerationReports] = useState<ModerationReport[]>(() => initialOpsRef.current!.moderationReports);
+  const [tickets, setTickets] = useState<SupportTicket[]>(() => initialOpsRef.current!.tickets);
   const [ticketReplyDraft, setTicketReplyDraft] = useState<Record<string, string>>({});
+
+  // Persist Super Admin operational changes cleanly across reloads
+  React.useEffect(() => {
+    try {
+      const payload: PersistedAdminOpsState = {
+        customUsers,
+        transactions,
+        complianceCases,
+        moderationReports,
+        tickets,
+      };
+      localStorage.setItem(ADMIN_OPS_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota warnings
+    }
+  }, [customUsers, transactions, complianceCases, moderationReports, tickets]);
+
+  // Hydrate live Supabase profiles, KYC, bookings, escrow & moderation records when available
+  React.useEffect(() => {
+    let active = true;
+    (async () => {
+      const [{ profiles, kycCases }, ledger] = await Promise.all([
+        fetchAdminProfilesAndKyc(),
+        fetchAdminLiveLedgerData(),
+      ]);
+      if (!active) return;
+
+      if (profiles.length > 0) {
+        setRemoteProfiles(
+          profiles.map((p) => {
+            const rKey = mapDbRoleToKey(p.platformRole);
+            return {
+              id: p.id,
+              name: p.fullName,
+              role: mapKeyToSovereignRoleLabel(rKey),
+              roleKey: rKey,
+              agency: p.agencyName || p.companyName || '',
+              email: p.email,
+              phone: p.phone || 'Not provided',
+              location: p.country || 'South Africa',
+              country: inferCountryFromLocation(p.country, p.country),
+              status: (p.status as SovereignUser['status']) || 'Active',
+              riskScore: p.kycStatus === 'Flagged' ? 78 : p.kycStatus === 'Approved' ? 8 : 24,
+              walletBalance: 0,
+              investments: 0,
+              listings: 0,
+              kycStatus:
+                p.kycStatus === 'Approved'
+                  ? 'Approved'
+                  : p.kycStatus === 'Flagged' || p.kycStatus === 'Rejected'
+                    ? 'Flagged'
+                    : p.isVerified
+                      ? 'Approved'
+                      : 'Pending',
+              fingerprint: `db_${p.id.slice(0, 8)}`,
+              lastActive: p.createdAt ? p.createdAt.split('T')[0] : 'Synced DB',
+              geoHistory: [p.country || 'Verified DB Account'],
+              isWalletFrozen: p.isWalletFrozen,
+              canPublish: p.canPublish,
+              notesHistory: [p.adminNote || 'Synced from Supabase profiles directory.'],
+            };
+          })
+        );
+      }
+
+      if (kycCases.length > 0) {
+        setComplianceCases((prev) => {
+          const seenIds = new Set(prev.map((c) => c.id));
+          const incoming: ComplianceCase[] = kycCases
+            .filter((k) => !seenIds.has(`KYC-${k.id}`))
+            .map((k) => ({
+              id: `KYC-${k.id}`,
+              userName: k.username,
+              subjectName: `${k.username} (${k.role})`,
+              subjectRole: k.role,
+              flagReason: k.rejectionReason || `${k.documentType || 'KYC'} · ${k.provider || 'Biometric Check'}`,
+              details: k.rejectionReason || `${k.documentType || 'ID Verification'} submitted via ${k.provider || 'FaceOnLive'}`,
+              status:
+                k.status === 'Approved'
+                  ? 'Approved Secure'
+                  : k.status === 'Rejected' || k.status === 'Flagged'
+                    ? 'Flagged High Risk'
+                    : 'Under Review',
+              riskScore: k.status === 'Rejected' || k.status === 'Flagged' ? 76 : k.status === 'Approved' ? 8 : 35,
+              dateCreated: k.updatedAt || new Date().toISOString(),
+            }));
+          return [...incoming, ...prev];
+        });
+      }
+
+      if (ledger.moderationReports.length > 0) {
+        setModerationReports((prev) => {
+          const seenIds = new Set(prev.map((r) => r.id));
+          const allowedContentTypes: ModerationReport['contentType'][] = [
+            'Property Listing',
+            'Review',
+            'Forum Post',
+            'Chat Private Log',
+          ];
+          const incoming: ModerationReport[] = ledger.moderationReports
+            .filter((r) => !seenIds.has(r.id))
+            .map((r) => ({
+              id: r.id,
+              contentType: allowedContentTypes.includes(r.contentType as ModerationReport['contentType'])
+                ? (r.contentType as ModerationReport['contentType'])
+                : 'Property Listing',
+              targetAsset: r.targetId,
+              reporterName: r.reporter,
+              reason: r.reason,
+              issue: r.reason,
+              status: (r.status as ModerationReport['status']) || 'Pending Investigation',
+              timestamp: r.createdAt,
+            }));
+          return [...incoming, ...prev];
+        });
+      }
+
+      if (ledger.escrowRows.length > 0 || ledger.stayBookings.length > 0) {
+        setTransactions((prev) => {
+          const seenIds = new Set(prev.map((t) => t.id));
+          const fromBookings: EscrowTransaction[] = ledger.stayBookings
+            .filter((b) => !seenIds.has(b.bookingRef))
+            .slice(0, 15)
+            .map((b) => ({
+              id: b.bookingRef,
+              type: 'Booking Payment',
+              senderName: b.guestName || b.guestEmail,
+              receiverName: b.propertyName,
+              assetName: `${b.propertyName} (${b.roomName})`,
+              amount: b.grandTotal,
+              fee: b.serviceFee,
+              status:
+                b.status === 'Confirmed'
+                  ? 'Completed'
+                  : b.status === 'Cancelled'
+                    ? 'Reversed'
+                    : 'Pending Escrow',
+              timestamp: new Date(b.createdAt).toISOString(),
+            }));
+          const fromEscrow: EscrowTransaction[] = ledger.escrowRows
+            .filter((e) => !seenIds.has(e.id))
+            .map((e) => {
+              const allowedStatus: EscrowTransaction['status'] =
+                e.status === 'Completed' ||
+                e.status === 'Pending Escrow' ||
+                e.status === 'Frozen Locked' ||
+                e.status === 'Reversed' ||
+                e.status === 'Completed Clear'
+                  ? e.status
+                  : e.status === 'Released'
+                    ? 'Completed Clear'
+                    : e.status === 'Refunded'
+                      ? 'Reversed'
+                      : 'Pending Escrow';
+              return {
+                id: e.id,
+                type: 'Property Escrow',
+                senderName: e.senderName,
+                receiverName: e.recipientName,
+                assetName: e.propertyTitle,
+                amount: e.amountZar,
+                fee: Math.round(e.amountZar * 0.025),
+                status: allowedStatus,
+                timestamp: e.createdAt,
+              };
+            });
+          return [...fromEscrow, ...fromBookings, ...prev];
+        });
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Settings draft form (syncs cleanly + persists via updateSettings)
   const [draftSettings, setDraftSettings] = useState(settings);
@@ -425,7 +669,7 @@ export default function SuperAdminDashboard({
         ]
       : [];
 
-    const combined = [...liveUserList, ...customUsers, ...partnerSeed, ...baseSeed];
+    const combined = [...liveUserList, ...remoteProfiles, ...customUsers, ...partnerSeed, ...baseSeed];
     const dedupedMap = new Map<string, ManagedAccount>();
     combined.forEach((acc) => {
       const key = (acc.email || acc.id).toLowerCase();
@@ -455,7 +699,7 @@ export default function SuperAdminDashboard({
         notesHistory: ov.adminNote ? [ov.adminNote, ...acc.notesHistory] : acc.notesHistory,
       };
     });
-  }, [currentUser, customUsers, userOverrides, roleControls, allProperties]);
+  }, [currentUser, remoteProfiles, customUsers, userOverrides, roleControls, allProperties]);
 
   const filteredAccounts = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
@@ -654,17 +898,24 @@ export default function SuperAdminDashboard({
     };
   }, [unifiedListings, countryMetrics, managedAccounts, countryConfigs]);
 
-  // --- MUTATION HANDLERS (ALL PERSIST TO AdminStateContext + SYNC LIVE) ---
+  // --- MUTATION HANDLERS (ALL PERSIST TO AdminStateContext + SUPABASE RPC + SYNC LIVE) ---
   const handleUserMutation = (
     account: ManagedAccount,
     action: 'approve_kyc' | 'suspend' | 'reinstate' | 'freeze_wallet' | 'unfreeze_wallet' | 'toggle_publish',
     newRole?: SovereignRoleKey
   ) => {
+    const rpcTarget = account.email || account.id;
     if (action === 'approve_kyc') {
       upsertUserOverride(
         { id: account.id, email: account.email, status: 'Active', kycStatus: 'Approved', adminNote: 'KYC approved by Super Admin.' },
         `Approved KYC & verification for ${account.name} (${account.roleKey}).`
       );
+      void syncAdminUserGovernanceRpc({
+        usernameOrEmail: rpcTarget,
+        status: 'Active',
+        kycStatus: 'Approved',
+        adminNote: 'KYC approved by Super Admin.',
+      });
       broadcastAdminAction('approve_verification', { id: account.id, email: account.email, name: account.name });
       addToast(`Approved KYC for ${account.name}. Role workspace synced.`, 'success');
     } else if (action === 'suspend') {
@@ -672,6 +923,12 @@ export default function SuperAdminDashboard({
         { id: account.id, email: account.email, status: 'Suspended', canPublish: false, adminNote: 'Suspended by Super Admin.' },
         `Suspended account access for ${account.name}.`
       );
+      void syncAdminUserGovernanceRpc({
+        usernameOrEmail: rpcTarget,
+        status: 'Suspended',
+        canPublish: false,
+        adminNote: 'Suspended by Super Admin.',
+      });
       broadcastAdminAction('suspend', { id: account.id, email: account.email, name: account.name });
       addToast(`Suspended ${account.name}. Access locked immediately.`, 'info');
     } else if (action === 'reinstate') {
@@ -679,6 +936,12 @@ export default function SuperAdminDashboard({
         { id: account.id, email: account.email, status: 'Active', canPublish: true, adminNote: 'Reinstated by Super Admin.' },
         `Reinstated active status for ${account.name}.`
       );
+      void syncAdminUserGovernanceRpc({
+        usernameOrEmail: rpcTarget,
+        status: 'Active',
+        canPublish: true,
+        adminNote: 'Reinstated by Super Admin.',
+      });
       broadcastAdminAction('approve_verification', { id: account.id, email: account.email, name: account.name });
       addToast(`Reinstated ${account.name}.`, 'success');
     } else if (action === 'freeze_wallet') {
@@ -686,6 +949,11 @@ export default function SuperAdminDashboard({
         { id: account.id, email: account.email, isWalletFrozen: true, adminNote: 'Wallet frozen pending payout audit.' },
         `Froze payouts & wallet for ${account.name}.`
       );
+      void syncAdminUserGovernanceRpc({
+        usernameOrEmail: rpcTarget,
+        isWalletFrozen: true,
+        adminNote: 'Wallet frozen pending payout audit.',
+      });
       broadcastAdminAction('freeze_wallet', { id: account.id, email: account.email, name: account.name });
       addToast(`Wallet frozen for ${account.name}.`, 'info');
     } else if (action === 'unfreeze_wallet') {
@@ -693,6 +961,11 @@ export default function SuperAdminDashboard({
         { id: account.id, email: account.email, isWalletFrozen: false, adminNote: 'Wallet cleared by Super Admin.' },
         `Unfroze wallet for ${account.name}.`
       );
+      void syncAdminUserGovernanceRpc({
+        usernameOrEmail: rpcTarget,
+        isWalletFrozen: false,
+        adminNote: 'Wallet cleared by Super Admin.',
+      });
       addToast(`Wallet unlocked for ${account.name}.`, 'success');
     } else if (action === 'toggle_publish') {
       const nextCanPublish = !account.canPublish;
@@ -700,6 +973,11 @@ export default function SuperAdminDashboard({
         { id: account.id, email: account.email, canPublish: nextCanPublish, adminNote: nextCanPublish ? 'Publishing enabled.' : 'Publishing disabled.' },
         `${nextCanPublish ? 'Enabled' : 'Restricted'} publishing privileges for ${account.name}.`
       );
+      void syncAdminUserGovernanceRpc({
+        usernameOrEmail: rpcTarget,
+        canPublish: nextCanPublish,
+        adminNote: nextCanPublish ? 'Publishing enabled.' : 'Publishing disabled.',
+      });
       addToast(`Publishing ${nextCanPublish ? 'enabled' : 'paused'} for ${account.name}.`, 'success');
     }
     if (newRole) {
@@ -707,6 +985,11 @@ export default function SuperAdminDashboard({
         { id: account.id, email: account.email, role: newRole, adminNote: `Role reassigned to ${newRole}.` },
         `Reassigned role for ${account.name} to ${newRole}.`
       );
+      void syncAdminUserGovernanceRpc({
+        usernameOrEmail: rpcTarget,
+        role: newRole,
+        adminNote: `Role reassigned to ${newRole}.`,
+      });
       broadcastAdminAction('role_changed', { id: account.id, email: account.email, name: account.name, role: newRole });
       addToast(`${account.name} role updated to ${roleControls[newRole]?.label || newRole}.`, 'success');
     }
@@ -762,6 +1045,11 @@ export default function SuperAdminDashboard({
       if (item.sourceRef && onUpdateProperty) {
         onUpdateProperty({ ...item.sourceRef, status: PropertyStatus.ACTIVE, verified: true });
       }
+      void syncAdminPropertyReviewRpc({
+        propertyId: item.id,
+        status: PropertyStatus.ACTIVE,
+        verified: true,
+      });
       broadcastAdminAction('approve_listing_asset', { id: item.id, title: item.title });
       addToast(`Approved "${item.title}" on live marketplace.`, 'success');
     } else if (action === 'verify') {
@@ -773,6 +1061,11 @@ export default function SuperAdminDashboard({
       if (item.sourceRef && onUpdateProperty) {
         onUpdateProperty({ ...item.sourceRef, verified: nextVerified });
       }
+      void syncAdminPropertyReviewRpc({
+        propertyId: item.id,
+        status: (item.status as PropertyStatus) || PropertyStatus.ACTIVE,
+        verified: nextVerified,
+      });
       addToast(`Verification badge ${nextVerified ? 'granted' : 'revoked'} for "${item.title}".`, 'success');
     } else if (action === 'feature') {
       const nextFeatured = !item.featured;
@@ -783,6 +1076,11 @@ export default function SuperAdminDashboard({
       if (item.sourceRef && onUpdateProperty) {
         onUpdateProperty({ ...item.sourceRef, featured: nextFeatured });
       }
+      void syncAdminPropertyReviewRpc({
+        propertyId: item.id,
+        status: (item.status as PropertyStatus) || PropertyStatus.ACTIVE,
+        featured: nextFeatured,
+      });
       addToast(`Homepage feature ${nextFeatured ? 'enabled' : 'disabled'} for "${item.title}".`, 'success');
     } else if (action === 'flag') {
       upsertListingOverride(
@@ -792,13 +1090,32 @@ export default function SuperAdminDashboard({
       if (item.sourceRef && onUpdateProperty) {
         onUpdateProperty({ ...item.sourceRef, status: PropertyStatus.PENDING, verified: false });
       }
+      void syncAdminPropertyReviewRpc({
+        propertyId: item.id,
+        status: PropertyStatus.PENDING,
+        verified: false,
+      });
       broadcastAdminAction('send_listing_warning', { id: item.id, title: item.title });
       addToast(`"${item.title}" moved to Pending Review.`, 'info');
     } else if (action === 'hide') {
-      upsertListingOverride({ id: item.id, hidden: true }, `Unpublished "${item.title}" from public feeds.`);
+      upsertListingOverride({ id: item.id, hidden: true, status: PropertyStatus.EXPIRED }, `Unpublished "${item.title}" from public feeds.`);
+      if (item.sourceRef && onUpdateProperty) {
+        onUpdateProperty({ ...item.sourceRef, status: PropertyStatus.EXPIRED });
+      }
+      void syncAdminPropertyReviewRpc({
+        propertyId: item.id,
+        status: PropertyStatus.EXPIRED,
+      });
       addToast(`"${item.title}" hidden from public pages.`, 'info');
     } else if (action === 'restore') {
       upsertListingOverride({ id: item.id, hidden: false, status: PropertyStatus.ACTIVE }, `Restored "${item.title}" to public feeds.`);
+      if (item.sourceRef && onUpdateProperty) {
+        onUpdateProperty({ ...item.sourceRef, status: PropertyStatus.ACTIVE });
+      }
+      void syncAdminPropertyReviewRpc({
+        propertyId: item.id,
+        status: PropertyStatus.ACTIVE,
+      });
       addToast(`"${item.title}" restored to public feeds.`, 'success');
     } else if (action === 'delete') {
       upsertListingOverride({ id: item.id, hidden: true }, `Removed "${item.title}" permanently.`);
@@ -867,11 +1184,19 @@ export default function SuperAdminDashboard({
   const handleSaveSettingsSection = (summary: string) => {
     updateSettings(draftSettings, summary);
     if (draftSettings.defaultCurrency !== settings.defaultCurrency) {
-      setAppCurrency(draftSettings.defaultCurrency);
+      setAppCurrency(draftSettings.defaultCurrency, true);
     }
     if (draftSettings.defaultLanguage !== settings.defaultLanguage) {
-      setAppLanguage(draftSettings.defaultLanguage);
+      setAppLanguage(draftSettings.defaultLanguage, true);
     }
+    window.dispatchEvent(
+      new CustomEvent('afriestate-admin-localization-sync', {
+        detail: {
+          defaultCurrency: draftSettings.defaultCurrency,
+          defaultLanguage: draftSettings.defaultLanguage,
+        },
+      })
+    );
     addToast('Platform settings saved and applied live.', 'success');
   };
 
@@ -2722,6 +3047,7 @@ export default function SuperAdminDashboard({
                       { key: 'longTerm', label: 'Long-Term Accommodation' },
                       { key: 'transport', label: 'Transport & Fleet Rentals' },
                       { key: 'wellness', label: 'Wellness Retreats & Clinics' },
+                      { key: 'flights', label: 'Flights & Global Airfare' },
                       { key: 'neighborhoods', label: 'Neighborhood Explorer' },
                       { key: 'professionals', label: 'Find a Professional' },
                       { key: 'hotelRegistration', label: '9-Stage Hotel Registration Flow' },

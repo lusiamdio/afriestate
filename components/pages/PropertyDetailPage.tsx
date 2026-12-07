@@ -46,6 +46,7 @@ import NeighborhoodGoogleMap from '../maps/NeighborhoodGoogleMap';
 import GroundingIntelligencePanel from '../maps/GroundingIntelligencePanel';
 import { fetchJsonStrict } from '../../lib/http';
 import { WidgetTabGroup } from '../widgets/EmbeddedWidgetToolkit';
+import { useAdminState } from '../../contexts/AdminStateContext';
 
 interface ShareMenuProps {
   propertyTitle: string;
@@ -160,6 +161,7 @@ const PropertyDetailPage: React.FC<PropertyDetailPageProps> = ({
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
   const shareRef = useRef<HTMLDivElement>(null);
   const { formatCurrency } = useCurrency();
+  const { settings } = useAdminState();
   const directShareUrl = useMemo(() => buildPropertyShareUrl(property.id), [property.id]);
 
   const [isValuating, setIsValuating] = useState(false);
@@ -266,7 +268,7 @@ Infrastructure: Solar=${property.hasSolar}, Generator=${property.hasGenerator}, 
 Provide estimated_value, confidence, and concise rationale.`;
 
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: settings.securityPolicies.aiModel || 'gemini-4-hydrogen',
         contents: prompt,
       });
 
@@ -674,49 +676,51 @@ Provide estimated_value, confidence, and concise rationale.`;
                 </div>
 
                 {/* AI Fair-Value Estimator */}
-                <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 sm:p-7 shadow-sm">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
-                    <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-                      <SparklesIcon className="w-4 h-4 text-amber-500 shrink-0" />
-                      <span>Property Intelligence Fair-Value Benchmark</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleRunValuation}
-                      disabled={isValuating}
-                      className="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-amber-400 dark:text-slate-950 dark:hover:bg-amber-300 text-white text-xs font-semibold transition-colors disabled:opacity-60"
-                    >
-                      {isValuating
-                        ? 'Analyzing Market...'
-                        : valuation
-                        ? 'Recalculate Valuation'
-                        : 'Estimate Fair Value'}
-                    </button>
-                  </div>
-
-                  {valuation ? (
-                    <div className="mt-4 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 space-y-2">
-                      <div className="flex flex-wrap items-center gap-3 text-sm">
-                        <span className="font-bold text-slate-900 dark:text-white font-mono tabular-nums">
-                          Estimated Fair Value: {formatCurrency(valuation.estimated_value)}
-                        </span>
-                        <span aria-hidden="true" className="text-slate-400">
-                          ·
-                        </span>
-                        <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                          {valuation.confidence} Confidence
-                        </span>
+                {settings.featureFlags.aiValuation !== false && (
+                  <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 sm:p-7 shadow-sm">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
+                      <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                        <SparklesIcon className="w-4 h-4 text-amber-500 shrink-0" />
+                        <span>Property Intelligence Fair-Value Benchmark</span>
                       </div>
-                      <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                        {valuation.rationale}
-                      </p>
+                      <button
+                        type="button"
+                        onClick={handleRunValuation}
+                        disabled={isValuating}
+                        className="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-amber-400 dark:text-slate-950 dark:hover:bg-amber-300 text-white text-xs font-semibold transition-colors disabled:opacity-60"
+                      >
+                        {isValuating
+                          ? 'Analyzing Market...'
+                          : valuation
+                          ? 'Recalculate Valuation'
+                          : 'Estimate Fair Value'}
+                      </button>
                     </div>
-                  ) : (
-                    <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
-                      Benchmark asking price against verified price-per-square-meter comparables and autonomous utility premiums in {property.address.city}.
-                    </p>
-                  )}
-                </div>
+
+                    {valuation ? (
+                      <div className="mt-4 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 space-y-2">
+                        <div className="flex flex-wrap items-center gap-3 text-sm">
+                          <span className="font-bold text-slate-900 dark:text-white font-mono tabular-nums">
+                            Estimated Fair Value: {formatCurrency(valuation.estimated_value)}
+                          </span>
+                          <span aria-hidden="true" className="text-slate-400">
+                            ·
+                          </span>
+                          <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                            {valuation.confidence} Confidence
+                          </span>
+                        </div>
+                        <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                          {valuation.rationale}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
+                        Benchmark asking price against verified price-per-square-meter comparables and autonomous utility premiums in {property.address.city}.
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {/* Amenities & Features */}
                 <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 sm:p-7 shadow-sm">

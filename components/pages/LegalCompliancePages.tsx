@@ -12,7 +12,6 @@ import { useToast } from '../../contexts/ToastContext';
 import { usePlatformState } from '../../contexts/PlatformStateContext';
 import { supabase } from '../../lib/supabase';
 import { sanitizeText } from '../../lib/security';
-import { WidgetTabGroup } from '../widgets/EmbeddedWidgetToolkit';
 import BrandLogo from '../BrandLogo';
 
 export type CompliancePageSlug = 'privacy-policy' | 'data-protection' | 'popia';
@@ -327,17 +326,29 @@ const BrandedComplianceShell: React.FC<{
 
     setIsSubmittingReq(true);
     try {
-      const { error } = await supabase.from('compliance_requests').insert({
-        user_id: currentUser?.id || null,
-        requester_email: cleanEmail,
-        requester_name: cleanName || null,
-        framework,
-        request_type: reqType,
-        details: cleanDetails || `${framework} formal ${reqType} request`,
-        status: 'Submitted',
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token;
+      const response = await fetch('/api/compliance/requests', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
+        body: JSON.stringify({
+          requesterEmail: cleanEmail,
+          requesterName: cleanName || undefined,
+          framework,
+          requestType: reqType,
+          details: cleanDetails || `${framework} formal ${reqType} request`,
+        }),
       });
-      if (error) throw error;
-      const refCode = `AE-${framework.toUpperCase().slice(0, 4)}-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result?.ok) {
+        throw new Error(result?.error || 'Unable to submit compliance request right now.');
+      }
+      const refCode =
+        result?.referenceCode ||
+        `AE-${framework.toUpperCase().slice(0, 4)}-${Date.now().toString(36).toUpperCase().slice(-6)}`;
       setReqReference(refCode);
       setReqDetails('');
       addToast(`Compliance request submitted (${refCode}).`, 'success');
@@ -675,12 +686,6 @@ const BrandedComplianceShell: React.FC<{
               </form>
             )}
           </section>
-
-          <WidgetTabGroup
-            title="Self-Service Security, Privacy &amp; Cookie Consent Toolkit"
-            subtitle="Generate compliant cookie consent banners, verify contact emails or policy URLs, screen breach exposure, and check document hashes under POPIA Section 19 controls."
-            toolIds={['cookie-consent', 'breach-checker', 'password-strength', 'hash-compare', 'validate-email', 'validate-url']}
-          />
         </article>
       </div>
     </div>

@@ -415,15 +415,17 @@ const Footer: React.FC<FooterProps> = ({
                         </a>
                       </li>
                     )}
-                    <li>
-                      <a
-                        href="/book-flights"
-                        onClick={(e) => handleLinkClick(e, () => onPageJump('book-flights'))}
-                        className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
-                      >
-                        Book Flights
-                      </a>
-                    </li>
+                    {flags.flights && (
+                      <li>
+                        <a
+                          href="/book-flights"
+                          onClick={(e) => handleLinkClick(e, () => onPageJump('book-flights'))}
+                          className="text-slate-300 hover:text-amber-300 transition-colors font-normal"
+                        >
+                          Book Flights
+                        </a>
+                      </li>
+                    )}
                   </>
                 )}
               </ul>

@@ -469,6 +469,21 @@ CREATE TABLE IF NOT EXISTS public.compliance_requests (
   updated_at timestamptz NOT NULL DEFAULT timezone('utc', now())
 );
 
+-- 5.6 Cookie & Privacy Consent Ledger (/api/privacy/consent)
+CREATE TABLE IF NOT EXISTS public.privacy_consents (
+  id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
+  user_id uuid NOT NULL UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
+  consent_token text NOT NULL,
+  essential boolean NOT NULL DEFAULT true,
+  analytics boolean NOT NULL DEFAULT false,
+  marketing boolean NOT NULL DEFAULT false,
+  personalization boolean NOT NULL DEFAULT false,
+  consent_version text NOT NULL DEFAULT '2026.1',
+  policy_slug text NOT NULL DEFAULT 'popia' CHECK (policy_slug IN ('privacy-policy', 'data-protection', 'popia')),
+  created_at timestamptz NOT NULL DEFAULT timezone('utc', now()),
+  updated_at timestamptz NOT NULL DEFAULT timezone('utc', now())
+);
+
 -- ---------------------------------------------------------------------------------------
 -- 6. TRIGGERS & INDEXES FOR NEW TABLES
 -- ---------------------------------------------------------------------------------------
@@ -497,6 +512,11 @@ CREATE TRIGGER trg_compliance_requests_updated_at
   BEFORE UPDATE ON public.compliance_requests
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
+DROP TRIGGER IF EXISTS trg_privacy_consents_updated_at ON public.privacy_consents;
+CREATE TRIGGER trg_privacy_consents_updated_at
+  BEFORE UPDATE ON public.privacy_consents
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
 CREATE INDEX IF NOT EXISTS idx_platform_bookings_user_created ON public.platform_bookings(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_platform_bookings_email ON public.platform_bookings(lower(customer_email), created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payment_settlements_user ON public.payment_settlements(user_id, settled_at DESC);
@@ -504,6 +524,7 @@ CREATE INDEX IF NOT EXISTS idx_payment_settlements_email ON public.payment_settl
 CREATE INDEX IF NOT EXISTS idx_flight_bookings_user ON public.flight_bookings(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_price_alerts_user ON public.flight_price_alerts(user_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_compliance_requests_status ON public.compliance_requests(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_privacy_consents_user ON public.privacy_consents(user_id, updated_at DESC);
 
 -- ---------------------------------------------------------------------------------------
 -- 7. STRICT ROW LEVEL SECURITY (RLS) FOR NEW TABLES
@@ -514,6 +535,7 @@ ALTER TABLE public.user_travel_preferences ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.flight_bookings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.flight_price_alerts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.compliance_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.privacy_consents ENABLE ROW LEVEL SECURITY;
 
 -- 7.1 platform_bookings
 DROP POLICY IF EXISTS "platform_bookings_select_scoped" ON public.platform_bookings;
@@ -665,6 +687,12 @@ CREATE POLICY "compliance_requests_insert" ON public.compliance_requests
 CREATE POLICY "compliance_requests_admin_update" ON public.compliance_requests
   FOR UPDATE USING (public.is_super_admin() OR public.is_service_role())
   WITH CHECK (public.is_super_admin() OR public.is_service_role());
+
+-- 7.7 privacy_consents
+DROP POLICY IF EXISTS "privacy_consents_owner_or_admin" ON public.privacy_consents;
+CREATE POLICY "privacy_consents_owner_or_admin" ON public.privacy_consents
+  FOR ALL USING (user_id = auth.uid() OR public.is_super_admin() OR public.is_service_role())
+  WITH CHECK (user_id = auth.uid() OR public.is_super_admin() OR public.is_service_role());
 
 -- ---------------------------------------------------------------------------------------
 -- 8. GUEST-TO-AUTHENTICATED BOOKING CLAIM RPC (Cross-Platform Session Continuity)
