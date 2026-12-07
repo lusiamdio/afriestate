@@ -13,6 +13,7 @@ import {
   ChevronDownIcon,
   MapPinIcon,
 } from '@heroicons/react/24/outline';
+import BrandLogo from './BrandLogo';
 
 interface FooterProps {
   onAboutClick: () => void;
@@ -169,9 +170,10 @@ const Footer: React.FC<FooterProps> = ({
               <button
                 type="button"
                 onClick={scrollToTop}
-                className="text-2xl font-bold text-white font-heading tracking-tight hover:text-amber-300 transition-colors"
+                className="inline-flex items-center gap-3 text-2xl font-bold text-white font-heading tracking-tight hover:text-amber-300 transition-colors"
               >
-                {settings.siteName || 'AfriEstate'}
+                <BrandLogo size="md" wordmark={settings.siteName || 'AfriEstate'} />
+                <span>{settings.siteName || 'AfriEstate'}</span>
               </button>
               <p className="mt-2 text-sm text-slate-400 leading-relaxed max-w-sm">
                 {settings.tagline || t.footer.tagline}

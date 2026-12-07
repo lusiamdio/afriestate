@@ -7,6 +7,7 @@ import { currencyOptions } from '../constants';
 import { Bars3Icon, XMarkIcon } from '@heroicons/react/24/outline';
 import NotificationsPanel from './NotificationsPanel';
 import { useAdminState } from '../contexts/AdminStateContext';
+import BrandLogo from './BrandLogo';
 
 interface HeaderProps {
   currentUser: User | null;
@@ -120,11 +121,12 @@ const Header: React.FC<HeaderProps> = (props) => {
   return (
     <header className="sticky top-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-xs transition-colors">
       <div className="w-full px-4 sm:px-6 lg:px-10 h-16 flex items-center justify-between gap-6">
-        {/* Zone 1: Single Text Element Brand Wordmark */}
+        {/* Zone 1: Brand Emblem & Wordmark */}
         <button 
           onClick={onHomeClick} 
-          className="flex items-center gap-2 shrink-0 group focus:outline-none"
+          className="flex items-center gap-2.5 shrink-0 group focus:outline-none"
         >
+          <BrandLogo size="sm" wordmark={settings.siteName || 'AfriEstate'} />
           <span className="text-xl font-black text-slate-900 dark:text-white tracking-tight whitespace-nowrap">
             {brandTitle}
           </span>

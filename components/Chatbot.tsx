@@ -4,6 +4,7 @@ import { GoogleGenAI, Chat } from "../lib/ai";
 import { ChatIcon, CloseIcon, SendIcon } from './icons/NavIcons';
 import { useTranslations } from '../contexts/LanguageContext';
 import { useAdminState } from '../contexts/AdminStateContext';
+import BrandLogo from './BrandLogo';
 
 interface ChatbotMessage {
   sender: 'ai' | 'user';
@@ -136,7 +137,10 @@ const Chatbot: React.FC = () => {
             <div className={`fixed bottom-0 right-0 w-full h-full sm:m-6 z-[60] sm:h-auto sm:max-h-[80vh] sm:w-96 glass-panel sm:rounded-xl shadow-2xl flex flex-col transition-all duration-300 ease-in-out ${isOpen ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-10 pointer-events-none'}`}>
                 {/* Header */}
                 <header className="bg-gradient-to-r from-brand-dark to-slate-800 text-white p-4 flex justify-between items-center sm:rounded-t-xl">
-                    <h3 className="font-bold text-lg">AfriEstate AI Assistant</h3>
+                    <div className="flex items-center gap-2.5">
+                        <BrandLogo size="sm" />
+                        <h3 className="font-bold text-lg">AfriEstate AI Assistant</h3>
+                    </div>
                     <button onClick={() => setIsOpen(false)} aria-label="Close Chat" className="p-1 rounded-full hover:bg-white/20 transition-colors">
                         <CloseIcon className="w-6 h-6" />
                     </button>
@@ -147,7 +151,7 @@ const Chatbot: React.FC = () => {
                     <div className="space-y-4">
                         {messages.map((msg, index) => (
                             <div key={index} className={`flex items-end gap-2 ${msg.sender === 'user' ? 'justify-end' : 'justify-start'}`}>
-                                {msg.sender === 'ai' && <div className="w-8 h-8 rounded-full bg-brand-dark flex items-center justify-center text-white font-bold text-sm flex-shrink-0">AI</div>}
+                                {msg.sender === 'ai' && <BrandLogo size="xs" className="w-8 h-8" />}
                                 <div className={`max-w-[80%] px-4 py-2.5 rounded-xl ${msg.sender === 'user' ? 'bg-brand-primary text-white rounded-br-lg' : 'bg-white dark:bg-slate-700 text-brand-dark dark:text-slate-200 rounded-bl-lg shadow-sm'}`}>
                                     <p className="text-sm whitespace-pre-wrap">{msg.text}</p>
                                 </div>
@@ -155,7 +159,7 @@ const Chatbot: React.FC = () => {
                         ))}
                         {isLoading && messages[messages.length-1]?.sender === 'user' && (
                              <div className="flex items-end gap-2 justify-start">
-                                <div className="w-8 h-8 rounded-full bg-brand-dark flex items-center justify-center text-white font-bold text-sm flex-shrink-0">AI</div>
+                                <BrandLogo size="xs" className="w-8 h-8" />
                                 <div className="max-w-xs px-4 py-3 rounded-xl bg-white dark:bg-slate-700 text-brand-dark shadow-sm">
                                     <div className="flex items-center space-x-1">
                                         <span className="h-2 w-2 bg-slate-400 rounded-full animate-bounce [animation-delay:-0.3s]"></span>

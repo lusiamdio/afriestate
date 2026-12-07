@@ -24,6 +24,7 @@ import InvestorDocuments from './investor/InvestorDocuments';
 import InvestorMessages from './investor/InvestorMessages';
 import InvestorAlertsPanel from './investor/InvestorAlertsPanel';
 import { getInvestmentAlertRules } from '../../lib/investmentAlerts';
+import BrandLogo from '../BrandLogo';
 
 interface InvestorDashboardProps {
   user: User;
@@ -145,10 +146,13 @@ const Sidebar: React.FC<{
 
   return (
     <aside className="w-64 bg-[#0B1F1A] text-white flex flex-col h-full border-r border-emerald-950 select-none">
-      <div className="px-4 py-4 border-b border-white/10 flex items-center justify-between">
-        <div>
-          <p className="text-[11px] uppercase tracking-widest text-amber-300/80 font-semibold">Capital Suite</p>
-          <p className="text-sm font-semibold text-white mt-0.5">Investor Terminal</p>
+      <div className="px-4 py-4 border-b border-white/10 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <BrandLogo size="sm" />
+          <div className="min-w-0">
+            <p className="text-[11px] uppercase tracking-widest text-amber-300/80 font-semibold truncate">Capital Suite</p>
+            <p className="text-sm font-semibold text-white mt-0.5 truncate">Investor Terminal</p>
+          </div>
         </div>
         <button
           onClick={closeSidebar}

@@ -33,6 +33,7 @@ import { FLAGSHIP_AFRICAN_GRAND_HOTEL, type StayPropertyProfile } from '../../da
 import { publishHotelListing, saveHotelRegistration } from '../../lib/data';
 import { generateListingSignature, sanitizeText } from '../../lib/security';
 import ImageDropzoneUploader, { type PresetImageOption } from '../ImageDropzoneUploader';
+import BrandLogo from '../BrandLogo';
 
 interface HotelRegistrationPageProps {
   onBack: () => void;
@@ -1264,9 +1265,12 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
           <div className="absolute inset-0 bg-gradient-to-t from-[#0B1F1A] via-[#0B1F1A]/80 to-[#0B1F1A]/50" />
           <div className="relative z-10 w-full px-4 sm:px-6 lg:px-10 py-14 lg:py-20 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
             <div className="lg:col-span-7 space-y-6">
-              <p className="text-xs font-semibold uppercase tracking-widest text-amber-300">
-                AfriEstate Hospitality Partner Onboarding
-              </p>
+              <div className="inline-flex items-center gap-2.5">
+                <BrandLogo size="sm" />
+                <p className="text-xs font-semibold uppercase tracking-widest text-amber-300">
+                  AfriEstate Hospitality Partner Onboarding
+                </p>
+              </div>
               <h1
                 className="text-4xl sm:text-5xl lg:text-6xl font-bold font-heading tracking-tight text-white leading-[1.06]"
                 style={{ textWrap: 'balance' }}
@@ -1606,9 +1610,12 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
         {/* Left Navigation Sidebar */}
         <aside className="lg:w-64 shrink-0 bg-[#0B1F1A] text-white p-5 flex flex-col justify-between">
           <div className="space-y-6">
-            <div>
-              <p className="text-xs font-bold uppercase tracking-widest text-amber-300">AFRIESTATE</p>
-              <h2 className="text-base font-bold font-heading text-white mt-0.5">Hotel Command Center</h2>
+            <div className="flex items-center gap-3">
+              <BrandLogo size="sm" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold uppercase tracking-widest text-amber-300">AFRIESTATE</p>
+                <h2 className="text-base font-bold font-heading text-white mt-0.5 truncate">Hotel Command Center</h2>
+              </div>
             </div>
 
             <nav className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-1">
@@ -1994,6 +2001,7 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
       <div className="sticky top-16 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
         <div className="w-full px-4 sm:px-6 lg:px-10 py-3 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
+            <BrandLogo size="xs" />
             <span className="text-xs font-black tracking-widest uppercase text-slate-900 dark:text-white">
               AFRIESTATE · HOTEL REGISTRATION
             </span>

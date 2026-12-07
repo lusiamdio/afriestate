@@ -721,7 +721,7 @@ export function buildSeoMetadataForRoute(params: {
     '@type': 'Organization',
     name: brand,
     url: toAbsoluteUrl(origin, '/'),
-    logo: toAbsoluteUrl(origin, '/images/coastal_mansion_1779978805301.png'),
+    logo: toAbsoluteUrl(origin, '/images/AfriEstate%20icon@1x.png'),
     sameAs: ['https://www.instagram.com/afriestate'],
   };
 

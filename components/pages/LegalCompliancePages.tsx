@@ -13,6 +13,7 @@ import { usePlatformState } from '../../contexts/PlatformStateContext';
 import { supabase } from '../../lib/supabase';
 import { sanitizeText } from '../../lib/security';
 import { WidgetTabGroup } from '../widgets/EmbeddedWidgetToolkit';
+import BrandLogo from '../BrandLogo';
 
 export type CompliancePageSlug = 'privacy-policy' | 'data-protection' | 'popia';
 
@@ -395,9 +396,12 @@ const BrandedComplianceShell: React.FC<{
       <section className="bg-[#0B1F1A] text-white py-14 sm:py-20 px-6 sm:px-10 lg:px-16 border-b border-emerald-950">
         <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-10 items-end">
           <div className="lg:col-span-8 space-y-4">
-            <p className="text-xs font-semibold uppercase tracking-[0.22em] text-[#C9A35D]">
-              {doc.eyebrow}
-            </p>
+            <div className="inline-flex items-center gap-2.5">
+              <BrandLogo size="sm" />
+              <p className="text-xs font-semibold uppercase tracking-[0.22em] text-[#C9A35D]">
+                {doc.eyebrow}
+              </p>
+            </div>
             <h1 className="font-heading text-3xl sm:text-5xl font-bold tracking-tight text-white">
               {doc.title}
             </h1>

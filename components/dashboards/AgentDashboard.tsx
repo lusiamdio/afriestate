@@ -30,6 +30,7 @@ import { ChatBubbleLeftRightIcon, TrophyIcon } from '../icons/ActionIcons';
 import { PlusIcon } from '@heroicons/react/24/outline';
 import AgentMessages from './agent/AgentMessages';
 import AgentLeaderboard from './agent/AgentLeaderboard';
+import BrandLogo from '../BrandLogo';
 
 interface AgentDashboardProps {
   user: User;
@@ -158,10 +159,13 @@ const Sidebar: React.FC<{
 
   return (
     <aside className="w-64 bg-[#0B1F1A] text-white flex flex-col h-full border-r border-emerald-950 select-none">
-      <div className="px-4 py-4 border-b border-white/10 flex items-center justify-between">
-        <div>
-          <p className="text-[11px] uppercase tracking-widest text-amber-300/80 font-semibold">Agent Console</p>
-          <p className="text-sm font-semibold text-white mt-0.5">Brokerage CRM</p>
+      <div className="px-4 py-4 border-b border-white/10 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <BrandLogo size="sm" />
+          <div className="min-w-0">
+            <p className="text-[11px] uppercase tracking-widest text-amber-300/80 font-semibold truncate">Agent Console</p>
+            <p className="text-sm font-semibold text-white mt-0.5 truncate">Brokerage CRM</p>
+          </div>
         </div>
         <button
           onClick={onCloseMobile}

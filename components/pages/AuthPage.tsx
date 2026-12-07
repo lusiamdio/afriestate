@@ -22,6 +22,7 @@ import {
 import { BuildingStorefrontIcon, BuildingOffice2Icon, UserIcon } from '@heroicons/react/24/solid';
 import { BanknotesIcon } from '../icons/ActionIcons';
 import { WidgetTabGroup } from '../widgets/EmbeddedWidgetToolkit';
+import BrandLogo from '../BrandLogo';
 
 export type AuthView =
   | 'login'
@@ -796,7 +797,7 @@ const AuthPage: React.FC<AuthPageProps> = ({
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#081713] via-[#0B1F1A]/70 to-[#081713]/45" />
 
-        <div className="relative z-10 flex items-center justify-between">
+        <div className="relative z-10 flex items-center justify-between gap-4">
           <button
             type="button"
             onClick={onBack}
@@ -805,9 +806,7 @@ const AuthPage: React.FC<AuthPageProps> = ({
             <ArrowLeftIcon className="w-4 h-4" />
             <span>Back to Marketplace</span>
           </button>
-          <span className="text-xs font-medium text-amber-300 tracking-wide">
-            Pan-African Real Estate Network
-          </span>
+          <BrandLogo size="sm" showWordmark tone="light" subtitle="Verified Network" />
         </div>
 
         <div className="relative z-10 my-auto py-8 lg:py-12 max-w-xl">
@@ -884,6 +883,9 @@ const AuthPage: React.FC<AuthPageProps> = ({
 
           {/* Page Title */}
           <div className="mb-7">
+            <div className="mb-3">
+              <BrandLogo size="md" showWordmark />
+            </div>
             <h2
               className="text-2xl sm:text-3xl font-bold font-heading text-slate-900 dark:text-white tracking-tight"
               style={{ textWrap: 'balance' }}

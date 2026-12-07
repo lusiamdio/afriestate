@@ -4,6 +4,7 @@ import { supabase } from './lib/supabase';
 import Header from './components/Header';
 import Footer from './components/Footer';
 import Hero from './components/Hero';
+import BrandLogo from './components/BrandLogo';
 import PropertyList from './components/PropertyList';
 import { CATEGORIES, AGENT_ACHIEVEMENTS, INVESTOR_ACHIEVEMENTS, DEFAULT_BLOG_POSTS, NEIGHBORHOOD_GUIDES } from './constants';
 import type { Property, SearchFilters, TourRequest, User, Message, Review, CalendarEvent, AgentProfile, Lead, Achievement, InvestorSettings, InvestmentRequest, BlogPost, Notification } from './types';
@@ -2643,6 +2644,7 @@ const App: React.FC = () => {
       {isPublicMaintenanceActive ? (
         <main className="flex-grow min-h-screen bg-[#0B1F1A] text-white flex items-center justify-center px-6 py-16">
           <div className="max-w-lg w-full bg-white/5 border border-white/10 rounded-2xl p-8 text-center space-y-5">
+            <BrandLogo size="lg" className="mx-auto" />
             <p className="text-xs font-semibold uppercase tracking-widest text-amber-300">
               {settings.siteName || 'AfriEstate'} · Scheduled Maintenance
             </p>

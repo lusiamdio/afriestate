@@ -10,6 +10,7 @@ import RentACarListingForm from '../RentACarListingForm';
 import WellnessListingForm from '../WellnessListingForm';
 import { PropertyStatus, type Property, type User } from '../../types';
 import { useAdminState, type SovereignRoleKey } from '../../contexts/AdminStateContext';
+import BrandLogo from '../BrandLogo';
 
 export type ServiceListingMode = 'hub' | 'transport' | 'wellness';
 
@@ -122,9 +123,12 @@ const ServiceListingPage: React.FC<ServiceListingPageProps> = ({
       {/* Hero Header */}
       <section className="bg-[#0B1F1A] text-white py-10 sm:py-12 border-b border-emerald-900/50">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 space-y-2">
-          <p className="text-xs font-bold uppercase tracking-widest text-amber-300">
-            AfriEstate Dedicated Partner Portal
-          </p>
+          <div className="inline-flex items-center gap-2.5">
+            <BrandLogo size="sm" />
+            <p className="text-xs font-bold uppercase tracking-widest text-amber-300">
+              AfriEstate Dedicated Partner Portal
+            </p>
+          </div>
           <h1 className="text-2xl sm:text-4xl font-bold font-heading text-white">{heroTitle}</h1>
           <p className="text-sm text-slate-300 max-w-2xl leading-relaxed">{heroSubtitle}</p>
         </div>

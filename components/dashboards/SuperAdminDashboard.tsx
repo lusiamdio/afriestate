@@ -53,6 +53,7 @@ import {
   type User,
 } from '../../types';
 import type { StayPropertyProfile } from '../../data/stayDetailData';
+import BrandLogo from '../BrandLogo';
 import { WidgetTabGroup } from '../widgets/EmbeddedWidgetToolkit';
 import { STAY_CATALOG_PROPERTIES } from '../../data/stayDetailData';
 import { COUNTRY_MARKET_GUIDES } from '../../data/africanNeighborhoodDatabase';
@@ -903,14 +904,17 @@ export default function SuperAdminDashboard({
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
-        <div className="h-16 px-5 border-b border-white/10 flex items-center justify-between shrink-0">
-          <div className="min-w-0">
-            <p className="font-heading text-base font-bold tracking-tight text-white truncate">
-              {settings.siteName} Admin
-            </p>
-            <p className="text-[11px] text-amber-300 font-medium truncate">
-              Platform Command Centre
-            </p>
+        <div className="h-16 px-4 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandLogo size="sm" wordmark={settings.siteName || 'AfriEstate'} />
+            <div className="min-w-0">
+              <p className="font-heading text-sm font-bold tracking-tight text-white truncate">
+                {settings.siteName} Admin
+              </p>
+              <p className="text-[10px] text-amber-300 font-medium truncate">
+                Platform Command Centre
+              </p>
+            </div>
           </div>
           <button
             type="button"

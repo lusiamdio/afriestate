@@ -28,6 +28,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { CURRENCY_SYMBOLS } from '../../constants';
 import { useAdminState, type SovereignRoleKey } from '../../contexts/AdminStateContext';
+import BrandLogo from '../BrandLogo';
 
 export type DashboardPortalMode = 'auto' | 'seeker' | 'agent' | 'investor';
 
@@ -116,7 +117,8 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
     return (
       <div className="min-h-[70vh] bg-[#FAF8F5] dark:bg-slate-950 flex items-center justify-center px-6 py-16">
         <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center space-y-3">
-          <div className="w-8 h-8 rounded-full border-2 border-[#0F2D25] dark:border-[#C9A35D] border-t-transparent animate-spin mx-auto" />
+          <BrandLogo size="lg" className="mx-auto" />
+          <div className="w-6 h-6 rounded-full border-2 border-[#0F2D25] dark:border-[#C9A35D] border-t-transparent animate-spin mx-auto" />
           <p className="text-xs font-semibold uppercase tracking-widest text-[#C9A35D]">
             AfriEstate Workspace
           </p>
@@ -132,6 +134,7 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
     return (
       <div className="min-h-[70vh] bg-[#FAF8F5] dark:bg-slate-950 flex items-center justify-center px-6 py-16">
         <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center space-y-4">
+          <BrandLogo size="lg" className="mx-auto" />
           <p className="text-xs font-semibold uppercase tracking-widest text-[#C9A35D]">
             AfriEstate Workspace
           </p>
