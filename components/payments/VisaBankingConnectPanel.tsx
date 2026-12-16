@@ -184,6 +184,8 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
       }
     }
 
+    let validatedLast4: string | undefined;
+    let validatedBrand: string | undefined;
     if (payoutRail === 'visa_direct_card' || visaCardNumber.trim()) {
       const cardCheck = validateCreditCard(visaCardNumber);
       if (!cardCheck.cardType.isVisa) {
@@ -198,6 +200,8 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
         setErrorMsg(cardCheck.reason || 'Card Luhn validation failed.');
         return;
       }
+      validatedLast4 = cardCheck.last4;
+      validatedBrand = cardCheck.cardType.brand;
     }
 
     setSubmitting(true);
@@ -215,7 +219,8 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
         routingCode: payoutRail === 'local_eft_visa' ? routingCode : undefined,
         iban: payoutRail === 'bank_iban_visa' ? iban : undefined,
         swiftBic: payoutRail !== 'visa_direct_card' ? swiftBic : undefined,
-        visaCardNumber: visaCardNumber.trim() ? visaCardNumber : undefined,
+        visaCardLast4: validatedLast4,
+        visaCardBrand: validatedBrand,
         visaCardExpiry: visaCardExpiry.trim() ? visaCardExpiry.trim() : undefined,
         acceptedCategories,
       });
@@ -697,10 +702,20 @@ export const VisaBankingConnectPanel: React.FC<VisaBankingConnectPanelProps> = (
                     disabled={pavChecking || !visaCardNumber.trim()}
                     onClick={async () => {
                       setErrorMsg(null);
+                      const cardCheck = validateCreditCard(visaCardNumber);
+                      if (!cardCheck.valid || !cardCheck.cardType.isVisa) {
+                        const msg = !cardCheck.cardType.isVisa
+                          ? 'Visa Direct requires a Visa card number starting with 4.'
+                          : cardCheck.reason || 'Card Luhn validation failed.';
+                        setErrorMsg(msg);
+                        onNotify?.(msg, 'error');
+                        return;
+                      }
                       setPavChecking(true);
                       try {
                         const res = await validateVisaCardPav({
-                          cardNumber: visaCardNumber,
+                          cardLast4: cardCheck.last4,
+                          cardBrand: cardCheck.cardType.brand,
                           cardExpiry: visaCardExpiry.trim() || undefined,
                           country,
                           requireVisaBrand: true,

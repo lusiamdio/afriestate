@@ -8,8 +8,6 @@ import React from 'react';
 import { StarIcon, TrophyIcon } from './components/icons/ActionIcons';
 import { RocketLaunchIcon } from './components/icons/AgentDashboardIcons';
 
-export { ALL_PROPERTIES } from './africanProperties';
-
 
 export const CATEGORIES = [
   {
@@ -73,7 +71,7 @@ export const NEIGHBORHOOD_GUIDES: NeighborhoodGuide[] = [
             { month: 'Apr', avgRent: 3520, avgSalePrice: 995000 },
         ],
         gallery: ['/images/images%20(18).jpg', '/images/images%20(19).jpg', '/images/841376502.webp'],
-        virtualTourUrl: 'https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0&autoplay=1&mute=1&loop=1',
+        virtualTourUrl: '',
         reviews: [
             { author: 'Chloe R.', quote: "Living here is an inspiration. There's always a new gallery opening or a street performance to see. The energy is unmatched!", image: '/images/tersia-kroonstad.webp' }
         ],
@@ -317,22 +315,7 @@ export const INVESTOR_FORUM_POSTS: ForumPost[] = [
     }
 ];
 
-export const CO_INVESTMENT_DEALS: CoInvestmentDeal[] = [
-    {
-        id: 'cid1',
-        propertyId: '6',
-        fundingGoal: 2000000,
-        fundedAmount: 1250000,
-        investorCount: 12,
-    },
-    {
-        id: 'cid2',
-        propertyId: '10',
-        fundingGoal: 4500000,
-        fundedAmount: 4000000,
-        investorCount: 4,
-    }
-];
+export const CO_INVESTMENT_DEALS: CoInvestmentDeal[] = [];
 
 export const PROFESSIONAL_CONTACTS: ProfessionalContact[] = [
     { id: 'pc1', name: 'Sarah Chen', specialty: 'Financial Advisor', rating: 4.9, reviewCount: 120, image: '/images/tersia-kroonstad.webp' },
@@ -340,24 +323,7 @@ export const PROFESSIONAL_CONTACTS: ProfessionalContact[] = [
     { id: 'pc3', name: 'Emily White', specialty: 'Property Manager', rating: 5.0, reviewCount: 210, image: '/images/tersia-kroonstad.webp' },
 ];
 
-export const EXCLUSIVE_DEALS: ExclusiveDeal[] = [
-    {
-        id: 'ed1',
-        propertyId: '9',
-        type: DealType.PREMIUM,
-    },
-    {
-        id: 'ed2',
-        propertyId: '5',
-        type: DealType.AUCTION,
-        auctionEnds: Date.now() + 3 * 24 * 60 * 60 * 1000, // 3 days from now
-    },
-    {
-        id: 'ed3',
-        propertyId: '10',
-        type: DealType.OFF_MARKET,
-    }
-];
+export const EXCLUSIVE_DEALS: ExclusiveDeal[] = [];
 
 export const INVESTOR_ACHIEVEMENTS: Omit<Achievement, 'id'>[] = [
     {

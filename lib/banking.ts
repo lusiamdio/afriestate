@@ -38,8 +38,10 @@ export interface ConnectPayoutAccountInput {
   routingCode?: string;
   iban?: string;
   swiftBic?: string;
-  visaCardNumber?: string;
+  visaCardLast4?: string;
+  visaCardBrand?: string;
   visaCardExpiry?: string;
+  visaPaymentToken?: string;
   acceptedCategories: AcceptedRevenueCategory[];
 }
 
@@ -186,9 +188,10 @@ export interface VisaPayoutV3Payload {
 }
 
 export interface VisaCardValidationInput {
-  cardNumber: string;
+  cardLast4: string;
+  cardBrand?: string;
   cardExpiry?: string;
-  cardCvv?: string;
+  paymentToken?: string;
   city?: string;
   country?: string;
   requireVisaBrand?: boolean;
@@ -301,8 +304,16 @@ export async function validateVisaCardPav(
 ): Promise<VisaCardValidationResult> {
   return fetchJsonStrict<VisaCardValidationResult>('/api/banking/visa-card-validation', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
+    headers: await getBankingAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      cardLast4: String(input.cardLast4 || '').replace(/\D/g, '').slice(-4),
+      cardBrand: input.cardBrand,
+      cardExpiry: input.cardExpiry,
+      paymentToken: input.paymentToken,
+      city: input.city,
+      country: input.country,
+      requireVisaBrand: input.requireVisaBrand,
+    }),
     timeoutMs: 15000,
   });
 }

@@ -11,7 +11,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { fetchJsonStrict } from '../../lib/http';
 import { validateVisaCardPav } from '../../lib/banking';
-import { supabase } from '../../lib/supabase';
+import { validateCreditCard } from '../../lib/security';
 import { WidgetTabGroup } from '../widgets/EmbeddedWidgetToolkit';
 
 export type AllowedSettlementCategory = 'flight' | 'short-stay' | 'car-hire';
@@ -109,18 +109,21 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
       const digits = cardNumber.replace(/\D/g, '');
       const cleanExpiry = cardExpiry.trim();
       const cleanCvv = cardCvv.replace(/\D/g, '');
-      if (digits.length < 13 || digits.length > 19 || !/^(0[1-9]|1[0-2])\/\d{2,4}$/.test(cleanExpiry) || cleanCvv.length < 3) {
-        setErrorMsg('Please enter valid card number (13-19 digits), expiry (MM/YY), and 3-4 digit CVV.');
+      const cardCheck = validateCreditCard(digits);
+      if (
+        !cardCheck.valid ||
+        !/^(0[1-9]|1[0-2])\/\d{2,4}$/.test(cleanExpiry) ||
+        cleanCvv.length < 3 ||
+        cleanCvv.length > 4
+      ) {
+        setErrorMsg(
+          cardCheck.reason ||
+            'Please enter valid card number (13-19 digits passing Luhn), expiry (MM/YY), and 3-4 digit CVV.'
+        );
         return;
       }
-      cardLast4 = digits.slice(-4);
-      cardBrand = digits.startsWith('4')
-        ? 'Visa'
-        : /^5[1-5]/.test(digits)
-        ? 'Mastercard'
-        : /^3[47]/.test(digits)
-        ? 'Amex'
-        : 'Card';
+      cardLast4 = cardCheck.last4;
+      cardBrand = cardCheck.cardType.brand !== 'Unknown' ? cardCheck.cardType.brand : 'Card';
     }
 
     if (paymentMethod.includes('Mobile Money') && mobileMoneyPhone.replace(/\D/g, '').length < 8) {
@@ -131,11 +134,11 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
     setIsSettling(true);
     try {
       let pavMeta: Record<string, string | undefined> = {};
-      if (paymentMethod === 'Card') {
+      if (paymentMethod === 'Card' && cardLast4) {
         const pavValidation = await validateVisaCardPav({
-          cardNumber,
+          cardLast4,
+          cardBrand,
           cardExpiry: cardExpiry.trim(),
-          cardCvv: cardCvv.replace(/\D/g, ''),
         });
         cardBrand = pavValidation.cardBrand;
         cardLast4 = pavValidation.cardLast4;
@@ -174,31 +177,6 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
       });
 
       setReceipt(settledReceipt);
-      try {
-        const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
-        if (authData?.user?.id) {
-          await supabase.from('payment_settlements').insert({
-            settlement_id: settledReceipt.settlementId,
-            transaction_ref: settledReceipt.transactionRef,
-            authorization_code: settledReceipt.authorizationCode,
-            user_id: authData.user.id,
-            booking_category: bookingCategory,
-            item_id: itemId,
-            item_title: settledReceipt.itemTitle || itemTitle,
-            amount: settledReceipt.amount,
-            currency: settledReceipt.currency || currencyCode,
-            payment_method: settledReceipt.paymentMethod || paymentMethod,
-            customer_name: settledReceipt.customerName || customerName.trim(),
-            customer_email: settledReceipt.customerEmail || customerEmail.trim().toLowerCase(),
-            status: settledReceipt.status || 'Settled',
-            protection_guarantee: settledReceipt.protectionGuarantee,
-            metadata: metadata || {},
-            settled_at: settledReceipt.settledAt || new Date().toISOString(),
-          });
-        }
-      } catch {
-        // Non-blocking receipt persistence
-      }
       await onSettled(settledReceipt);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to authorize real-time payment settlement. Please retry.');

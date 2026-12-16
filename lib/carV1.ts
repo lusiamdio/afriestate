@@ -29,8 +29,8 @@ export interface CarV1PaxDetails {
 export interface CarV1PaymentDetails {
   card_type: string;
   card_code: string;
-  card_no: string;
-  card_cvv: string;
+  card_last4?: string;
+  payment_token?: string;
   expiry_date: string;
   card_holder_name: string;
 }

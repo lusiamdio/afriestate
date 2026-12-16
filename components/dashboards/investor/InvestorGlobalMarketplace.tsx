@@ -4,13 +4,14 @@ import type { MarketHotspot, Property, ExclusiveDeal, MarketComparison } from '.
 import { DealType } from '../../../types';
 import { MarketplaceIcon, TagIcon, ScaleIcon } from '../../icons/InvestorDashboardIcons';
 import { CpuChipIcon } from '../../icons/ActionIcons';
-import { EXCLUSIVE_DEALS, ALL_PROPERTIES } from '../../../constants';
+import { EXCLUSIVE_DEALS } from '../../../constants';
 import { useCurrency } from '../../../contexts/CurrencyContext';
 
 type MarketplaceTab = 'hotspots' | 'deals' | 'analysis';
 
 interface InvestorGlobalMarketplaceProps {
   onOpenDetailModal: (property: Property) => void;
+  allProperties?: Property[];
 }
 
 const comparisonSchema = {
@@ -57,7 +58,10 @@ const DEFAULT_HOTSPOTS: MarketHotspot[] = [
   },
 ];
 
-const InvestorGlobalMarketplace: React.FC<InvestorGlobalMarketplaceProps> = ({ onOpenDetailModal }) => {
+const InvestorGlobalMarketplace: React.FC<InvestorGlobalMarketplaceProps> = ({
+  onOpenDetailModal,
+  allProperties = [],
+}) => {
   const [activeTab, setActiveTab] = useState<MarketplaceTab>('hotspots');
 
   return (
@@ -107,7 +111,9 @@ const InvestorGlobalMarketplace: React.FC<InvestorGlobalMarketplaceProps> = ({ o
       </div>
 
       {activeTab === 'hotspots' && <AIHotspots />}
-      {activeTab === 'deals' && <ExclusiveDeals onOpenDetailModal={onOpenDetailModal} />}
+      {activeTab === 'deals' && (
+        <ExclusiveDeals onOpenDetailModal={onOpenDetailModal} allProperties={allProperties} />
+      )}
       {activeTab === 'analysis' && <CrossBorderAnalysis />}
     </div>
   );
@@ -195,16 +201,32 @@ const AIHotspots: React.FC = () => {
   );
 };
 
-const ExclusiveDeals: React.FC<{ onOpenDetailModal: (property: Property) => void }> = ({ onOpenDetailModal }) => {
+const ExclusiveDeals: React.FC<{
+  onOpenDetailModal: (property: Property) => void;
+  allProperties: Property[];
+}> = ({ onOpenDetailModal, allProperties }) => {
   const { formatCurrency } = useCurrency();
   const deals = useMemo(
     () =>
       EXCLUSIVE_DEALS.map((deal) => ({
         ...deal,
-        property: ALL_PROPERTIES.find((p) => p.id === deal.propertyId),
+        property: allProperties.find((p) => p.id === deal.propertyId),
       })).filter((d): d is { property: Property } & ExclusiveDeal => d.property !== undefined),
-    []
+    [allProperties]
   );
+
+  if (deals.length === 0) {
+    return (
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-10 text-center">
+        <p className="text-sm font-semibold text-slate-900 dark:text-white">
+          No exclusive off-market deals active right now
+        </p>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+          Published investment allocations and syndicated offerings will appear here automatically.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-5">

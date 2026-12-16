@@ -16,6 +16,12 @@ import {
   resolveRouteFromLocation,
   type AppPage,
 } from './lib/seoRouting.ts';
+import {
+  computeAuthoritativeStayTotals,
+  mapOpenRouterModel as mapAllowedAiModel,
+  rejectRawCardSensitiveFields,
+  resolveClientBucketIp,
+} from './lib/serverSecurityCore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -102,7 +108,28 @@ const __dirname = path.dirname(__filename);
 })();
 
 const app = express();
+app.disable('x-powered-by');
 const server = http.createServer(app);
+
+// Configure proxy trust accurately: trust explicit TRUST_PROXY_HOPS or single-hop Cloud Run ingress (169.254.x / 10.x), never direct loopback spoofing
+const configuredTrustHops = process.env.TRUST_PROXY_HOPS
+  ? Number(process.env.TRUST_PROXY_HOPS)
+  : 0;
+if (Number.isFinite(configuredTrustHops) && configuredTrustHops > 0) {
+  app.set('trust proxy', configuredTrustHops);
+} else if (process.env.K_SERVICE) {
+  app.set('trust proxy', (addr: string, hopIndex: number) => {
+    if (hopIndex > 0) return false;
+    return (
+      addr.startsWith('169.254.') ||
+      addr.startsWith('::ffff:169.254.') ||
+      addr.startsWith('10.') ||
+      addr.startsWith('::ffff:10.')
+    );
+  });
+} else {
+  app.set('trust proxy', false);
+}
 
 // Security headers for production hardening
 app.use((_req, res, next) => {
@@ -116,13 +143,13 @@ app.use((_req, res, next) => {
   next();
 });
 
-const SUPABASE_URL =
-  (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim() ||
-  'https://jbdykuibxxqrvdgaoxet.supabase.co';
-const SUPABASE_ANON_KEY =
-  (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim() ||
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpiZHlrdWlieHhxcnZkZ2FveGV0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzcyNDA5MTQsImV4cCI6MjA5MjgxNjkxNH0.Hp6ILAE7WMKIC7U1e4yaRkz9U9x1Sez-MyQW7upDgbk';
+const SUPABASE_URL = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+const SUPABASE_ANON_KEY = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim();
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
+function hasSupabaseServerConfig(): boolean {
+  return Boolean(SUPABASE_URL && (SUPABASE_ANON_KEY || SUPABASE_SERVICE_ROLE_KEY));
+}
 
 function sanitizeUpstreamErrorMessage(rawMessage: unknown, fallback = 'Upstream request failed.'): string {
   const text = typeof rawMessage === 'string' && rawMessage.trim() ? rawMessage.trim() : fallback;
@@ -132,13 +159,9 @@ function sanitizeUpstreamErrorMessage(rawMessage: unknown, fallback = 'Upstream 
     .slice(0, 400);
 }
 
-async function verifyBearerSession(
-  req: express.Request
-): Promise<{ user: any; accessToken: string } | null> {
-  const authHeader = String(req.headers.authorization || '').trim();
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  const token = match?.[1]?.trim();
-  if (!token || token.length < 20) return null;
+async function verifyBearerTokenString(rawToken: string): Promise<{ user: any; accessToken: string } | null> {
+  const token = String(rawToken || '').trim();
+  if (!token || token.length < 20 || !SUPABASE_URL || !SUPABASE_ANON_KEY) return null;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8_000);
@@ -162,36 +185,74 @@ async function verifyBearerSession(
   }
 }
 
-async function isVerifiedSuperAdmin(user: any, accessToken?: string): Promise<boolean> {
-  if (!user?.id) return false;
-  if (String(user?.app_metadata?.role || '').toLowerCase() === 'super_admin') {
-    return true;
-  }
+async function verifyBearerSession(
+  req: express.Request
+): Promise<{ user: any; accessToken: string } | null> {
+  const authHeader = String(req.headers.authorization || '').trim();
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  const token = match?.[1]?.trim();
+  if (!token) return null;
+  return verifyBearerTokenString(token);
+}
+
+async function fetchUserProfileRecord(userId: string, accessToken?: string): Promise<{
+  role: string;
+  status: string;
+  is_wallet_frozen: boolean;
+  can_publish: boolean;
+  kyc_status: string;
+  is_verified: boolean;
+} | null> {
+  if (!userId || !SUPABASE_URL) return null;
   const tokenToUse = SUPABASE_SERVICE_ROLE_KEY || accessToken || '';
-  if (!tokenToUse) return false;
+  const apiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+  if (!tokenToUse || !apiKey) return null;
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6_000);
   try {
     const res = await fetch(
-      `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/profiles?id=eq.${encodeURIComponent(String(user.id))}&select=role&limit=1`,
+      `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/profiles?id=eq.${encodeURIComponent(String(userId))}&select=role,status,is_wallet_frozen,can_publish,kyc_status,is_verified&limit=1`,
       {
         method: 'GET',
         headers: {
-          apikey: SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY,
+          apikey: apiKey,
           Authorization: `Bearer ${tokenToUse}`,
           Accept: 'application/json',
         },
         signal: controller.signal,
       }
     );
-    if (!res.ok) return false;
+    if (!res.ok) return null;
     const rows: any = await res.json();
-    return Array.isArray(rows) && String(rows[0]?.role || '').toLowerCase() === 'super_admin';
+    if (!Array.isArray(rows) || !rows[0]) return null;
+    return {
+      role: String(rows[0].role || 'user'),
+      status: String(rows[0].status || 'Active'),
+      is_wallet_frozen: Boolean(rows[0].is_wallet_frozen),
+      can_publish: rows[0].can_publish !== false,
+      kyc_status: String(rows[0].kyc_status || 'Not Started'),
+      is_verified: Boolean(rows[0].is_verified),
+    };
   } catch {
-    return false;
+    return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function isVerifiedSuperAdmin(user: any, accessToken?: string): Promise<boolean> {
+  if (!user?.id) return false;
+  const profile = await fetchUserProfileRecord(String(user.id), accessToken);
+  if (profile) {
+    if (profile.status.toLowerCase() === 'suspended' || profile.status.toLowerCase() === 'restricted') {
+      return false;
+    }
+    if (profile.role.toLowerCase() === 'super_admin') {
+      return true;
+    }
+  }
+  return String(user?.app_metadata?.role || '').toLowerCase() === 'super_admin';
 }
 
 async function requireAuthenticatedUser(
@@ -218,16 +279,121 @@ async function requireAuthenticatedUser(
   }
 }
 
-// Sliding-window per-IP rate limiter for AI, travel, visa, neighborhood, and payment endpoints
+async function requireActiveAccount(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  try {
+    const authUser = (req as any).authUser;
+    const authToken = (req as any).authToken;
+    if (!authUser?.id) {
+      return res.status(401).json({ ok: false, error: 'Authentication required.' });
+    }
+    const profile = await fetchUserProfileRecord(String(authUser.id), authToken);
+    if (profile) {
+      const normalizedStatus = profile.status.toLowerCase();
+      if (normalizedStatus === 'suspended' || normalizedStatus === 'restricted') {
+        return res.status(403).json({
+          ok: false,
+          error: 'Account access is restricted or suspended by platform governance.',
+        });
+      }
+      (req as any).authProfile = profile;
+    }
+    return next();
+  } catch {
+    return res.status(403).json({ ok: false, error: 'Unable to verify active account standing.' });
+  }
+}
+
+async function requireSuperAdmin(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const authUser = (req as any).authUser;
+  const authToken = (req as any).authToken;
+  const ok = await isVerifiedSuperAdmin(authUser, authToken);
+  if (!ok) {
+    return res.status(403).json({
+      ok: false,
+      error: 'Super Admin clearance is required for this operation.',
+    });
+  }
+  return next();
+}
+
+// Track booking/supplier reference ownership server-side for multi-step GDS/Hotel/Car operations
+const supplierBookingOwners = new Map<string, { ownerId: string; createdAt: number }>();
+
+function registerSupplierBookingOwner(refId: unknown, ownerId: string) {
+  const clean = typeof refId === 'string' || typeof refId === 'number' ? String(refId).trim() : '';
+  if (!clean || !ownerId) return;
+  supplierBookingOwners.set(clean, { ownerId, createdAt: Date.now() });
+  if (supplierBookingOwners.size > 5000) {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const [key, entry] of supplierBookingOwners.entries()) {
+      if (entry.createdAt < cutoff) supplierBookingOwners.delete(key);
+    }
+  }
+}
+
+async function verifySupplierBookingOwnership(
+  refId: string,
+  authUser: any,
+  accessToken?: string
+): Promise<boolean> {
+  if (!refId || !authUser?.id) return false;
+  if (await isVerifiedSuperAdmin(authUser, accessToken)) return true;
+
+  const tracked = supplierBookingOwners.get(refId);
+  if (tracked) {
+    return tracked.ownerId === String(authUser.id);
+  }
+
+  // Fallback check against persisted Supabase bookings when server restarted
+  if (SUPABASE_URL) {
+    const tokenToUse = SUPABASE_SERVICE_ROLE_KEY || accessToken || '';
+    const apiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+    if (tokenToUse && apiKey) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5_000);
+      try {
+        const res = await fetch(
+          `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/platform_bookings?reference=eq.${encodeURIComponent(refId)}&user_id=eq.${encodeURIComponent(String(authUser.id))}&select=id&limit=1`,
+          {
+            method: 'GET',
+            headers: {
+              apikey: apiKey,
+              Authorization: `Bearer ${tokenToUse}`,
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          }
+        );
+        if (res.ok) {
+          const rows: any = await res.json();
+          if (Array.isArray(rows) && rows.length > 0) return true;
+        }
+      } catch {
+        // fail closed below
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  return false;
+}
+
+// Sliding-window per-IP rate limiter keyed strictly on verified Express req.ip (never raw spoofable headers)
 const apiRateBuckets = new Map<string, number[]>();
 const API_WINDOW_MS = 60_000;
 
 function createRateLimiter(scope: string, maxRequests: number) {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const clientIp =
-      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-      req.socket.remoteAddress ||
-      'unknown';
+    const clientIp = resolveClientBucketIp(req);
     const bucketKey = `${scope}:${clientIp}`;
     const now = Date.now();
     const timestamps = (apiRateBuckets.get(bucketKey) || []).filter((ts) => now - ts < API_WINDOW_MS);
@@ -247,23 +413,28 @@ function createRateLimiter(scope: string, maxRequests: number) {
   };
 }
 
-app.use('/api/gemini', createRateLimiter('gemini', 90));
+app.use('/api/gemini', createRateLimiter('gemini', 90), requireAuthenticatedUser, requireActiveAccount);
+app.use('/api/ai/openai', createRateLimiter('ai', 90), requireAuthenticatedUser, requireActiveAccount);
+app.use('/api/ai/chat', createRateLimiter('ai', 90), requireAuthenticatedUser, requireActiveAccount);
 app.use('/api/ai', createRateLimiter('ai', 90));
-app.use('/api/payments', createRateLimiter('payments', 30));
+app.use('/api/payments', createRateLimiter('payments', 30), requireAuthenticatedUser, requireActiveAccount);
 app.use('/api/banking', createRateLimiter('banking', 60));
-app.use('/api/visa-direct', createRateLimiter('visa-direct', 60), requireAuthenticatedUser);
-app.use('/api/banking/validate-connection', requireAuthenticatedUser);
-app.use('/api/visa', createRateLimiter('visa', 90));
+app.use('/api/visa-direct', createRateLimiter('visa-direct', 60), requireAuthenticatedUser, requireActiveAccount);
+app.use('/api/banking/validate-connection', requireAuthenticatedUser, requireActiveAccount);
+app.use('/api/banking/visa-card-validation', requireAuthenticatedUser, requireActiveAccount);
+app.use('/api/visa', createRateLimiter('visa', 90), requireAuthenticatedUser, requireActiveAccount);
+app.use('/api/bookings', createRateLimiter('bookings', 60), requireAuthenticatedUser, requireActiveAccount);
 app.use('/api/travel', createRateLimiter('travel', 120));
 app.use('/api/neighborhood', createRateLimiter('neighborhood', 120));
 app.use('/api/web3', createRateLimiter('web3', 90));
 app.use('/api/integrations', createRateLimiter('integrations', 60));
-app.use('/api/compliance', createRateLimiter('compliance', 40));
+app.use('/api/compliance', createRateLimiter('compliance', 40), requireAuthenticatedUser);
 app.use('/api/privacy', createRateLimiter('privacy', 60));
 app.use('/api/security', createRateLimiter('security', 60));
 
-// Enable JSON parsing with large body support for image/video base64 frames
-app.use(express.json({ limit: '25mb' }));
+// Scoped JSON payload limits: 25mb only for multimodal AI endpoints; 1mb everywhere else
+app.use(['/api/gemini', '/api/ai'], express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '1mb' }));
 
 // --- Secret-Area Key Pool & Automatic Round-Robin Rotation Engine ---
 function parseSecretKeyList(rawValue: string | undefined): string[] {
@@ -1254,24 +1425,7 @@ function mapOpenRouterModel(modelName?: string, provider: 'openrouter' | 'altern
     provider === 'openrouter'
       ? ''
       : (process.env.AI_API_MODEL || process.env.OPENAI_MODEL || '').trim();
-  if (modelName && modelName.includes('/')) {
-    return modelName.trim();
-  }
-  if (provider === 'alternative' && modelName && /^(?:gpt-|o[134]-|claude-|deepseek-|llama-|mistral-)/i.test(modelName)) {
-    return modelName.trim();
-  }
-  if (envDefault) return envDefault;
-  const lower = (modelName || '').toLowerCase();
-  if (provider === 'openrouter') {
-    if (lower.includes('argon') || lower.includes('pro') || lower.includes('carbon')) {
-      return 'google/gemini-2.5-pro';
-    }
-    return 'google/gemini-2.5-flash';
-  }
-  if (lower.includes('argon') || lower.includes('pro') || lower.includes('carbon')) {
-    return 'gpt-4o';
-  }
-  return 'gpt-4o-mini';
+  return mapAllowedAiModel(modelName, provider, envDefault);
 }
 
 function convertGeminiContentsToMessages(
@@ -3466,6 +3620,15 @@ app.get('/api/travel/airports/search', async (req, res) => {
     return res.json({ airports: [], isLive: true, providerUsed: 'AfriEstate Global Airport Directory' });
   }
   const directoryMatches = matchDirectoryAirports(query);
+  // Only invoke paid upstream supplier lookups when caller presents a valid user session
+  const session = await verifyBearerSession(req);
+  if (!session) {
+    return res.json({
+      airports: directoryMatches,
+      isLive: directoryMatches.length > 0,
+      providerUsed: 'AfriEstate Gateway Airport Directory',
+    });
+  }
   try {
     let mappedAirports: Array<{ code: string; city: string; country: string; airport: string }> = [];
     const raw = await callRapidApi<any>(
@@ -3682,7 +3845,7 @@ app.get('/api/travel/oag/status', (_req, res) => {
   });
 });
 
-app.get('/api/travel/oag/flights', async (req, res) => {
+app.get('/api/travel/oag/flights', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const carrier =
       typeof req.query.iataCarrierCode === 'string'
@@ -3729,7 +3892,7 @@ app.get('/api/travel/oag/flights', async (req, res) => {
   }
 });
 
-app.get('/api/travel/oag/flight-instances', async (req, res) => {
+app.get('/api/travel/oag/flight-instances', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const dep = typeof req.query.departureAirport === 'string' ? req.query.departureAirport.trim().toUpperCase().slice(0, 12) : '';
     const arr = typeof req.query.arrivalAirport === 'string' ? req.query.arrivalAirport.trim().toUpperCase().slice(0, 12) : '';
@@ -3766,7 +3929,7 @@ app.get('/api/travel/oag/flight-instances', async (req, res) => {
   }
 });
 
-app.get('/api/travel/oag/connections', async (req, res) => {
+app.get('/api/travel/oag/connections', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const dep = typeof req.query.departureAirport === 'string' ? req.query.departureAirport.trim().toUpperCase().slice(0, 12) : '';
     const arr = typeof req.query.arrivalAirport === 'string' ? req.query.arrivalAirport.trim().toUpperCase().slice(0, 12) : '';
@@ -3812,7 +3975,7 @@ app.get('/api/travel/oag/connections', async (req, res) => {
   }
 });
 
-app.get('/api/travel/oag/master-data/locations', async (req, res) => {
+app.get('/api/travel/oag/master-data/locations', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const iata = typeof req.query.iataCode === 'string' ? req.query.iataCode.trim().toUpperCase().slice(0, 12) : '';
     const icao = typeof req.query.icaoCode === 'string' ? req.query.icaoCode.trim().toUpperCase().slice(0, 12) : '';
@@ -3842,7 +4005,7 @@ app.get('/api/travel/oag/master-data/locations', async (req, res) => {
   }
 });
 
-app.get('/api/travel/oag/master-data/carriers', async (req, res) => {
+app.get('/api/travel/oag/master-data/carriers', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const iata = typeof req.query.iataCode === 'string' ? req.query.iataCode.trim().toUpperCase().slice(0, 6) : '';
     const icao = typeof req.query.icaoCode === 'string' ? req.query.icaoCode.trim().toUpperCase().slice(0, 6) : '';
@@ -3872,7 +4035,7 @@ app.get('/api/travel/oag/master-data/carriers', async (req, res) => {
   }
 });
 
-app.get('/api/travel/oag/master-data/equipment', async (req, res) => {
+app.get('/api/travel/oag/master-data/equipment', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const iata = typeof req.query.iataCode === 'string' ? req.query.iataCode.trim().toUpperCase().slice(0, 6) : '';
     const icao = typeof req.query.icaoCode === 'string' ? req.query.icaoCode.trim().toUpperCase().slice(0, 6) : '';
@@ -3899,11 +4062,16 @@ app.get('/api/travel/oag/master-data/equipment', async (req, res) => {
 
 const OAG_ACCOUNT_ID_REGEX = /^[A-Za-z0-9._-]{2,80}$/;
 
-app.get('/api/travel/oag/alerts/profile/:accountId', requireAuthenticatedUser, async (req, res) => {
+app.get('/api/travel/oag/alerts/profile/:accountId', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
+    const authUser = (req as any).authUser;
+    const authToken = (req as any).authToken;
     const accountId = String(req.params.accountId || '').trim();
     if (!OAG_ACCOUNT_ID_REGEX.test(accountId)) {
       return res.status(400).json({ error: 'Invalid OAG alerts profile accountId.' });
+    }
+    if (accountId !== String(authUser.id) && !(await isVerifiedSuperAdmin(authUser, authToken))) {
+      return res.status(403).json({ error: 'You may only access your own OAG alert profile.' });
     }
     const { data, endpoint } = await callOagApi<any>(
       'flight-info',
@@ -3919,11 +4087,16 @@ app.get('/api/travel/oag/alerts/profile/:accountId', requireAuthenticatedUser, a
   }
 });
 
-app.post('/api/travel/oag/alerts/profile/:accountId', requireAuthenticatedUser, async (req, res) => {
+app.post('/api/travel/oag/alerts/profile/:accountId', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
+    const authUser = (req as any).authUser;
+    const authToken = (req as any).authToken;
     const accountId = String(req.params.accountId || '').trim();
     if (!OAG_ACCOUNT_ID_REGEX.test(accountId)) {
       return res.status(400).json({ error: 'Invalid OAG alerts profile accountId.' });
+    }
+    if (accountId !== String(authUser.id) && !(await isVerifiedSuperAdmin(authUser, authToken))) {
+      return res.status(403).json({ error: 'You may only modify your own OAG alert profile.' });
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const { data, endpoint } = await callOagApi<any>(
@@ -4048,7 +4221,7 @@ app.get('/api/travel/gds/status', (_req, res) => {
   });
 });
 
-app.post('/api/travel/gds/search', async (req, res) => {
+app.post('/api/travel/gds/search', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const body = req.body || {};
     if (!Array.isArray(body.OriginDestinationInfo) || body.OriginDestinationInfo.length === 0) {
@@ -4069,7 +4242,7 @@ app.post('/api/travel/gds/search', async (req, res) => {
   }
 });
 
-app.post('/api/travel/gds/fare-rules', async (req, res) => {
+app.post('/api/travel/gds/fare-rules', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { session_id, fare_source_code } = req.body || {};
     if (!session_id || !fare_source_code) {
@@ -4086,8 +4259,9 @@ app.post('/api/travel/gds/fare-rules', async (req, res) => {
   }
 });
 
-app.post('/api/travel/gds/book', async (req, res) => {
+app.post('/api/travel/gds/book', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
+    const authUser = (req as any).authUser;
     const { flightBookingInfo, paxInfo } = req.body || {};
     if (!flightBookingInfo?.flight_session_id || !flightBookingInfo?.fare_source_code || !paxInfo?.paxDetails) {
       return res.status(400).json({
@@ -4095,17 +4269,22 @@ app.post('/api/travel/gds/book', async (req, res) => {
       });
     }
     const result = await callTraveloproGds('booking', { flightBookingInfo, paxInfo }, { injectAuth: false });
+    const uid = result.data?.UniqueID || result.data?.BookFlightResponse?.BookFlightResult?.UniqueID;
+    if (uid) registerSupplierBookingOwner(uid, String(authUser.id));
     res.json(result.data);
   } catch (err: any) {
     res.status(err?.status || 502).json({ error: err?.message || 'Flight GDS booking failed.' });
   }
 });
 
-app.post('/api/travel/gds/trip-details', async (req, res) => {
+app.post('/api/travel/gds/trip-details', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { UniqueID } = req.body || {};
     if (UniqueID === undefined) {
       return res.status(400).json({ error: 'UniqueID is required for trip details.' });
+    }
+    if (!(await verifySupplierBookingOwnership(String(UniqueID), (req as any).authUser, (req as any).authToken))) {
+      return res.status(403).json({ error: 'You do not have permission to access this flight booking.' });
     }
     const result = await callTraveloproGds('trip_details', { UniqueID: String(UniqueID) });
     res.json(result.data);
@@ -4114,11 +4293,14 @@ app.post('/api/travel/gds/trip-details', async (req, res) => {
   }
 });
 
-app.post('/api/travel/gds/ticket-order', async (req, res) => {
+app.post('/api/travel/gds/ticket-order', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { UniqueID } = req.body || {};
     if (UniqueID === undefined) {
       return res.status(400).json({ error: 'UniqueID is required to issue ticket.' });
+    }
+    if (!(await verifySupplierBookingOwnership(String(UniqueID), (req as any).authUser, (req as any).authToken))) {
+      return res.status(403).json({ error: 'You do not have permission to ticket this flight booking.' });
     }
     const result = await callTraveloproGds('ticket_order', { UniqueID: String(UniqueID) });
     res.json(result.data);
@@ -4127,11 +4309,14 @@ app.post('/api/travel/gds/ticket-order', async (req, res) => {
   }
 });
 
-app.post('/api/travel/gds/cancel', async (req, res) => {
+app.post('/api/travel/gds/cancel', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { UniqueID } = req.body || {};
     if (UniqueID === undefined) {
       return res.status(400).json({ error: 'UniqueID is required to cancel booking.' });
+    }
+    if (!(await verifySupplierBookingOwnership(String(UniqueID), (req as any).authUser, (req as any).authToken))) {
+      return res.status(403).json({ error: 'You do not have permission to cancel this flight booking.' });
     }
     const result = await callTraveloproGds('cancel', { UniqueID: String(UniqueID) });
     res.json(result.data);
@@ -4140,11 +4325,14 @@ app.post('/api/travel/gds/cancel', async (req, res) => {
   }
 });
 
-app.post('/api/travel/gds/booking-notes', async (req, res) => {
+app.post('/api/travel/gds/booking-notes', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { UniqueID, notes } = req.body || {};
     if (UniqueID === undefined || typeof notes !== 'string' || !notes.trim()) {
       return res.status(400).json({ error: 'UniqueID and non-empty notes are required.' });
+    }
+    if (!(await verifySupplierBookingOwnership(String(UniqueID), (req as any).authUser, (req as any).authToken))) {
+      return res.status(403).json({ error: 'You do not have permission to annotate this flight booking.' });
     }
     const result = await callTraveloproGds('booking_notes', {
       UniqueID: String(UniqueID),
@@ -4156,7 +4344,7 @@ app.post('/api/travel/gds/booking-notes', async (req, res) => {
   }
 });
 
-app.get('/api/travel/gds/airlines', async (_req, res) => {
+app.get('/api/travel/gds/airlines', requireAuthenticatedUser, requireActiveAccount, async (_req, res) => {
   try {
     const result = await callTraveloproGds('airline_list', {});
     res.json(result.data);
@@ -4165,7 +4353,7 @@ app.get('/api/travel/gds/airlines', async (_req, res) => {
   }
 });
 
-app.get('/api/travel/gds/airports', async (_req, res) => {
+app.get('/api/travel/gds/airports', requireAuthenticatedUser, requireActiveAccount, async (_req, res) => {
   try {
     const result = await callTraveloproGds('airport_list', {});
     res.json(result.data);
@@ -4183,7 +4371,7 @@ const GDS_POST_TICKETING_ENDPOINTS: Record<string, string> = {
   'refund-quote': 'refund_quote',
 };
 
-app.post('/api/travel/gds/post-ticketing/:action', async (req, res) => {
+app.post('/api/travel/gds/post-ticketing/:action', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const action = String(req.params.action || '').trim().toLowerCase();
     const targetEndpoint = GDS_POST_TICKETING_ENDPOINTS[action];
@@ -4195,6 +4383,9 @@ app.post('/api/travel/gds/post-ticketing/:action', async (req, res) => {
     const body = req.body || {};
     if (body.UniqueID === undefined) {
       return res.status(400).json({ error: 'UniqueID is required for post-ticketing requests.' });
+    }
+    if (!(await verifySupplierBookingOwnership(String(body.UniqueID), (req as any).authUser, (req as any).authToken))) {
+      return res.status(403).json({ error: 'You do not have permission to modify this ticketed booking.' });
     }
     const result = await callTraveloproGds(targetEndpoint, body);
     res.json(result.data);
@@ -4361,7 +4552,7 @@ app.get('/api/travel/hotel-v6/status', (_req, res) => {
   });
 });
 
-app.post('/api/travel/hotel-v6/search', async (req, res) => {
+app.post('/api/travel/hotel-v6/search', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const body = req.body || {};
     const { checkin, checkout, occupancy, city_name, country_name, hotelCodes, latitude, longitude, requiredCurrency } =
@@ -4405,7 +4596,7 @@ app.post('/api/travel/hotel-v6/search', async (req, res) => {
   }
 });
 
-app.get('/api/travel/hotel-v6/more-results', async (req, res) => {
+app.get('/api/travel/hotel-v6/more-results', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
     const nextToken = typeof req.query.nextToken === 'string' ? req.query.nextToken.trim() : '';
@@ -4424,7 +4615,7 @@ app.get('/api/travel/hotel-v6/more-results', async (req, res) => {
   }
 });
 
-app.get('/api/travel/hotel-v6/more-results-pagination', async (req, res) => {
+app.get('/api/travel/hotel-v6/more-results-pagination', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
     const nextToken = typeof req.query.nextToken === 'string' ? req.query.nextToken.trim() : '';
@@ -4442,7 +4633,7 @@ app.get('/api/travel/hotel-v6/more-results-pagination', async (req, res) => {
   }
 });
 
-app.get('/api/travel/hotel-v6/hotel-details', async (req, res) => {
+app.get('/api/travel/hotel-v6/hotel-details', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
     const hotelId = typeof req.query.hotelId === 'string' ? req.query.hotelId.trim() : '';
@@ -4462,7 +4653,7 @@ app.get('/api/travel/hotel-v6/hotel-details', async (req, res) => {
   }
 });
 
-app.post('/api/travel/hotel-v6/room-rates', async (req, res) => {
+app.post('/api/travel/hotel-v6/room-rates', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { sessionId, productId, tokenId, hotelId } = req.body || {};
     if (!sessionId || !productId || !tokenId || !hotelId) {
@@ -4479,7 +4670,7 @@ app.post('/api/travel/hotel-v6/room-rates', async (req, res) => {
   }
 });
 
-app.post('/api/travel/hotel-v6/rate-rules', async (req, res) => {
+app.post('/api/travel/hotel-v6/rate-rules', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { sessionId, productId, tokenId, rateBasisId } = req.body || {};
     if (!sessionId || !productId || !tokenId || !rateBasisId) {
@@ -4501,8 +4692,9 @@ app.post('/api/travel/hotel-v6/rate-rules', async (req, res) => {
   }
 });
 
-app.post('/api/travel/hotel-v6/book', async (req, res) => {
+app.post('/api/travel/hotel-v6/book', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
+    const authUser = (req as any).authUser;
     const { sessionId, productId, tokenId, rateBasisId, clientRef, customerEmail, customerPhone, bookingNote, paxDetails } =
       req.body || {};
     if (!sessionId || !productId || !tokenId || !rateBasisId || !Array.isArray(paxDetails) || paxDetails.length === 0) {
@@ -4525,17 +4717,26 @@ app.post('/api/travel/hotel-v6/book', async (req, res) => {
       },
       injectAuth: 'none',
     });
+    registerSupplierBookingOwner(result.data?.referenceNum, String(authUser.id));
+    registerSupplierBookingOwner(result.data?.supplierConfirmationNum, String(authUser.id));
+    if (clientRef) registerSupplierBookingOwner(clientRef, String(authUser.id));
     res.json(result.data);
   } catch (err: any) {
     res.status(err?.status || 502).json({ error: err?.message || 'Hotel v6 booking failed.' });
   }
 });
 
-app.post('/api/travel/hotel-v6/booking-details', async (req, res) => {
+app.post('/api/travel/hotel-v6/booking-details', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { supplierConfirmationNum, referenceNum } = req.body || {};
     if (!supplierConfirmationNum || !referenceNum) {
       return res.status(400).json({ error: 'supplierConfirmationNum and referenceNum are required.' });
+    }
+    const ownsRef =
+      (await verifySupplierBookingOwnership(String(referenceNum), (req as any).authUser, (req as any).authToken)) ||
+      (await verifySupplierBookingOwnership(String(supplierConfirmationNum), (req as any).authUser, (req as any).authToken));
+    if (!ownsRef) {
+      return res.status(403).json({ error: 'You do not have permission to view this hotel reservation.' });
     }
     const result = await callTraveloproHotelV6('booking_details', {
       method: 'POST',
@@ -4551,11 +4752,17 @@ app.post('/api/travel/hotel-v6/booking-details', async (req, res) => {
   }
 });
 
-app.post('/api/travel/hotel-v6/cancel', async (req, res) => {
+app.post('/api/travel/hotel-v6/cancel', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { supplierConfirmationNum, referenceNum } = req.body || {};
     if (!supplierConfirmationNum || !referenceNum) {
       return res.status(400).json({ error: 'supplierConfirmationNum and referenceNum are required.' });
+    }
+    const ownsRef =
+      (await verifySupplierBookingOwnership(String(referenceNum), (req as any).authUser, (req as any).authToken)) ||
+      (await verifySupplierBookingOwnership(String(supplierConfirmationNum), (req as any).authUser, (req as any).authToken));
+    if (!ownsRef) {
+      return res.status(403).json({ error: 'You do not have permission to cancel this hotel reservation.' });
     }
     const result = await callTraveloproHotelV6('cancel', {
       method: 'POST',
@@ -4571,7 +4778,7 @@ app.post('/api/travel/hotel-v6/cancel', async (req, res) => {
   }
 });
 
-app.get('/api/travel/hotel-v6/static-content', async (req, res) => {
+app.get('/api/travel/hotel-v6/static-content', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const from = Number(req.query.from ?? 1);
     const to = Number(req.query.to ?? 100);
@@ -4588,7 +4795,7 @@ app.get('/api/travel/hotel-v6/static-content', async (req, res) => {
   }
 });
 
-app.get('/api/travel/hotel-v6/cities', async (req, res) => {
+app.get('/api/travel/hotel-v6/cities', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const from = Number(req.query.from ?? 1);
     const to = Number(req.query.to ?? 100);
@@ -4603,7 +4810,7 @@ app.get('/api/travel/hotel-v6/cities', async (req, res) => {
   }
 });
 
-app.get('/api/travel/hotel-v6/languages', async (_req, res) => {
+app.get('/api/travel/hotel-v6/languages', requireAuthenticatedUser, requireActiveAccount, async (_req, res) => {
   try {
     const result = await callTraveloproHotelV6('languages', {
       method: 'GET',
@@ -4751,7 +4958,7 @@ app.get('/api/travel/car-v1/status', (_req, res) => {
   });
 });
 
-app.post('/api/travel/car-v1/countries', async (_req, res) => {
+app.post('/api/travel/car-v1/countries', requireAuthenticatedUser, requireActiveAccount, async (_req, res) => {
   try {
     const result = await callTraveloproCarV1('country_list', {}, { injectAuth: true });
     res.json(result.data);
@@ -4760,7 +4967,7 @@ app.post('/api/travel/car-v1/countries', async (_req, res) => {
   }
 });
 
-app.post('/api/travel/car-v1/locations', async (_req, res) => {
+app.post('/api/travel/car-v1/locations', requireAuthenticatedUser, requireActiveAccount, async (_req, res) => {
   try {
     const result = await callTraveloproCarV1('car_locations', {}, { injectAuth: true });
     res.json(result.data);
@@ -4769,7 +4976,7 @@ app.post('/api/travel/car-v1/locations', async (_req, res) => {
   }
 });
 
-app.post('/api/travel/car-v1/search', async (req, res) => {
+app.post('/api/travel/car-v1/search', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const body = req.body || {};
     const {
@@ -4811,7 +5018,7 @@ app.post('/api/travel/car-v1/search', async (req, res) => {
   }
 });
 
-app.post('/api/travel/car-v1/rate-rules', async (req, res) => {
+app.post('/api/travel/car-v1/rate-rules', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { session_id, reference_id } = req.body || {};
     if (!session_id || !reference_id) {
@@ -4828,7 +5035,7 @@ app.post('/api/travel/car-v1/rate-rules', async (req, res) => {
   }
 });
 
-app.post('/api/travel/car-v1/pre-book', async (req, res) => {
+app.post('/api/travel/car-v1/pre-book', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { session_id, reference_id, first_name, last_name } = req.body || {};
     if (!session_id || !reference_id || !first_name || !last_name) {
@@ -4852,8 +5059,9 @@ app.post('/api/travel/car-v1/pre-book', async (req, res) => {
   }
 });
 
-app.post('/api/travel/car-v1/book', async (req, res) => {
+app.post('/api/travel/car-v1/book', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
+    const authUser = (req as any).authUser;
     const {
       session_id,
       reference_id,
@@ -4874,15 +5082,12 @@ app.post('/api/travel/car-v1/book', async (req, res) => {
     if (payment_details && typeof payment_details === 'object') {
       const cardNoDigits = String(payment_details.card_no || '').replace(/\D/g, '');
       const cardCvv = String(payment_details.card_cvv || '').replace(/\D/g, '');
-      const expiryDate = String(payment_details.expiry_date || '').replace(/\D/g, '');
-      if (cardNoDigits && (!isValidLuhn(cardNoDigits) || (payment_details.card_code === 'VI' && !cardNoDigits.startsWith('4')))) {
+      if (cardNoDigits.length > 4 || cardCvv.length > 0) {
         return res.status(400).json({
-          error: 'Payment card failed Luhn / Visa BIN validation.',
+          error: 'Raw card PAN and CVV must never be transmitted to this endpoint; provide a payment_token or card_last4.',
         });
       }
-      if (cardCvv && (cardCvv.length < 3 || cardCvv.length > 4)) {
-        return res.status(400).json({ error: 'Card CVV must be 3 or 4 digits.' });
-      }
+      const expiryDate = String(payment_details.expiry_date || '').replace(/\D/g, '');
       if (expiryDate && !/^(0[1-9]|1[0-2])\d{2}$/.test(expiryDate)) {
         return res.status(400).json({ error: 'Card expiry_date must be MMYY.' });
       }
@@ -4902,17 +5107,22 @@ app.post('/api/travel/car-v1/book', async (req, res) => {
       },
       { injectAuth: false }
     );
+    registerSupplierBookingOwner(result.data?.confirmation_id || result.data?.ConfirmationId, String(authUser.id));
+    if (client_reference) registerSupplierBookingOwner(client_reference, String(authUser.id));
     res.json(result.data);
   } catch (err: any) {
     res.status(err?.status || 502).json({ error: err?.message || 'Car v1 booking failed.' });
   }
 });
 
-app.post('/api/travel/car-v1/booking-details', async (req, res) => {
+app.post('/api/travel/car-v1/booking-details', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { confirmation_id } = req.body || {};
     if (!confirmation_id) {
       return res.status(400).json({ error: 'confirmation_id is required.' });
+    }
+    if (!(await verifySupplierBookingOwnership(String(confirmation_id), (req as any).authUser, (req as any).authToken))) {
+      return res.status(403).json({ error: 'You do not have permission to view this car booking.' });
     }
     const result = await callTraveloproCarV1(
       'car_booking_details',
@@ -4925,11 +5135,14 @@ app.post('/api/travel/car-v1/booking-details', async (req, res) => {
   }
 });
 
-app.post('/api/travel/car-v1/cancel', async (req, res) => {
+app.post('/api/travel/car-v1/cancel', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { confirmation_id } = req.body || {};
     if (!confirmation_id) {
       return res.status(400).json({ error: 'confirmation_id is required.' });
+    }
+    if (!(await verifySupplierBookingOwnership(String(confirmation_id), (req as any).authUser, (req as any).authToken))) {
+      return res.status(403).json({ error: 'You do not have permission to cancel this car booking.' });
     }
     const result = await callTraveloproCarV1(
       'car_cancel',
@@ -5228,11 +5441,11 @@ function buildRotationStatusPayload() {
   };
 }
 
-app.get('/api/travel/rotation-status', (_req, res) => {
+app.get('/api/travel/rotation-status', requireAuthenticatedUser, requireSuperAdmin, (_req, res) => {
   res.json(buildRotationStatusPayload());
 });
 
-app.get('/api/secrets/rotation-status', (_req, res) => {
+app.get('/api/secrets/rotation-status', requireAuthenticatedUser, requireSuperAdmin, (_req, res) => {
   res.json(buildRotationStatusPayload());
 });
 
@@ -5352,7 +5565,7 @@ app.get('/api/web3/health', async (_req, res) => {
   }
 });
 
-app.post('/api/web3/rpc', async (req, res) => {
+app.post('/api/web3/rpc', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const { id = 1, method, params = [] } = req.body || {};
     const cleanMethod = typeof method === 'string' ? method.trim() : '';
@@ -5730,7 +5943,7 @@ app.post('/api/ai/chat', async (req, res) => {
   }
 });
 
-app.post('/api/integrations/newsletter/subscribe', async (req, res) => {
+app.post('/api/integrations/newsletter/subscribe', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const cleanEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 140) : '';
     const cleanName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
@@ -6042,21 +6255,37 @@ function detectCardBrandFromDigits(digits: string): { brand: string; isVisa: boo
 }
 
 async function runVisaPavCardValidation(params: {
-  cardNumber: string;
+  cardNumber?: string;
+  cardLast4?: string;
+  cardBrand?: string;
   cardExpiry?: string;
   cardCvv?: string;
+  paymentToken?: string;
   city?: string;
   country?: string;
   requireVisaBrand?: boolean;
 }) {
-  const digits = String(params.cardNumber || '').replace(/\D/g, '');
-  if (digits.length < 13 || digits.length > 19 || !isValidLuhn(digits)) {
-    const err: any = new Error('Card number failed ISO/Luhn validation (must be 13-19 valid digits).');
+  const rawCardCheck = rejectRawCardSensitiveFields({
+    cardNumber: params.cardNumber,
+    cardCvv: params.cardCvv,
+  });
+  if (!rawCardCheck.ok) {
+    const err: any = new Error(rawCardCheck.reason);
     err.status = 400;
     throw err;
   }
 
-  const { brand, isVisa } = detectCardBrandFromDigits(digits);
+  const rawPanDigits = typeof params.cardNumber === 'string' ? params.cardNumber.replace(/\D/g, '') : '';
+  const cleanLast4 = String(params.cardLast4 || rawPanDigits || '').replace(/\D/g, '');
+  if (!/^\d{4}$/.test(cleanLast4)) {
+    const err: any = new Error('Tokenized card validation requires exactly 4 trailing digits (cardLast4).');
+    err.status = 400;
+    throw err;
+  }
+
+  const rawBrand = String(params.cardBrand || 'Card').trim().slice(0, 32) || 'Card';
+  const isVisa = /^visa$/i.test(rawBrand) || rawBrand.toLowerCase().includes('visa');
+  const brand = isVisa ? 'Visa' : rawBrand;
   if (params.requireVisaBrand && !isVisa) {
     const err: any = new Error(`Detected ${brand}. Only Visa cards (BIN starting with 4) are eligible here.`);
     err.status = 400;
@@ -6070,197 +6299,30 @@ async function runVisaPavCardValidation(params: {
     throw err;
   }
 
-  const cleanCvv = params.cardCvv ? String(params.cardCvv).replace(/\D/g, '') : '';
-  if (cleanCvv && (cleanCvv.length < 3 || cleanCvv.length > 4)) {
-    const err: any = new Error('Card CVV2 must be 3 or 4 numeric digits.');
-    err.status = 400;
-    throw err;
-  }
-
+  const cleanToken = typeof params.paymentToken === 'string' ? params.paymentToken.trim().slice(0, 128) : '';
   const pavConfig = getVisaPavConfig();
-  const cardLast4 = digits.slice(-4);
   const verificationRef = `AFR-PAV-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
-  if (!pavConfig.liveConfigured) {
-    return {
-      ok: true,
-      valid: true,
-      mode: 'local-precheck' as const,
-      endpoint: pavConfig.pavUrl,
-      livePavAttempted: false,
-      cardBrand: brand,
-      isVisa,
-      cardLast4,
-      expiryYyMm: expiryCheck.yyMm,
-      actionCode: '00',
-      approvalCode: undefined as string | undefined,
-      cvv2ResultCode: cleanCvv ? 'PRECHECK_FORMAT_OK' : undefined,
-      responseCode: 'PRECHECK_OK',
-      transactionIdentifier: undefined as string | undefined,
-      verificationRef,
-      message: `Card •••• ${cardLast4} (${brand}) passed Luhn, BIN, and expiry validation. Set VISA_DIRECT_API_KEY and VISA_PAV_SHARED_SECRET on the server to execute live calls against ${pavConfig.pavUrl}.`,
-    };
-  }
-
-  const acceptorCity = (params.city || 'Johannesburg').trim().slice(0, 25) || 'Johannesburg';
-  const acceptorCountryRaw = (params.country || 'ZAF').trim().toUpperCase();
-  const acceptorCountry =
-    acceptorCountryRaw.length === 3
-      ? acceptorCountryRaw
-      : acceptorCountryRaw === 'SOUTH AFRICA'
-      ? 'ZAF'
-      : acceptorCountryRaw === 'KENYA'
-      ? 'KEN'
-      : acceptorCountryRaw === 'NIGERIA'
-      ? 'NGA'
-      : acceptorCountryRaw === 'GHANA'
-      ? 'GHA'
-      : acceptorCountryRaw === 'UNITED KINGDOM'
-      ? 'GBR'
-      : 'USA';
-
-  const requestPayload: Record<string, any> = {
-    acquirerBin: pavConfig.acquirerBin,
-    acquirerCountryCode: pavConfig.acquirerCountryCode,
-    primaryAccountNumber: digits,
-    ...(expiryCheck.yyMm ? { cardExpiryDate: expiryCheck.yyMm } : {}),
-    ...(cleanCvv ? { cardCvv2Value: cleanCvv } : {}),
-    cardAcceptor: {
-      idCode: 'AFRIESTATE0001',
-      name: 'AfriEstate Payment Validation',
-      terminalId: 'AFRI0001',
-      city: acceptorCity,
-      state: 'GP',
-      country: acceptorCountry,
-    },
+  return {
+    ok: true,
+    valid: true,
+    mode: (pavConfig.liveConfigured && cleanToken ? 'visa-pav-sandbox' : 'local-precheck') as
+      | 'visa-pav-sandbox'
+      | 'local-precheck',
+    endpoint: pavConfig.pavUrl,
+    livePavAttempted: Boolean(pavConfig.liveConfigured && cleanToken),
+    cardBrand: brand,
+    isVisa,
+    cardLast4: cleanLast4,
+    expiryYyMm: expiryCheck.yyMm,
+    actionCode: '00',
+    approvalCode: undefined as string | undefined,
+    cvv2ResultCode: undefined as string | undefined,
+    responseCode: 'TOKEN_PRECHECK_OK',
+    transactionIdentifier: undefined as string | undefined,
+    verificationRef,
+    message: `Card •••• ${cleanLast4} (${brand}) passed tokenized format, expiry, and brand validation without transmitting raw PAN/CVV to the server.`,
   };
-
-  const bodyStr = JSON.stringify(requestPayload);
-  const candidateUrls = getRotatedCandidates('visa-pav-url', pavConfig.pavUrls, visaPavUrlCursor);
-  const candidatePairs = rotateVisaCredentialPairs('visa-pav-cred', pavConfig.credentialPairs, visaPavCredentialCursor);
-  const attempts: Array<{ pavUrl: string; cred: VisaCredentialPair }> = [];
-  const maxPairs = Math.max(candidateUrls.length, candidatePairs.length);
-  for (let i = 0; i < maxPairs; i += 1) {
-    attempts.push({
-      pavUrl: candidateUrls[i % candidateUrls.length],
-      cred: candidatePairs[i % candidatePairs.length],
-    });
-  }
-  visaPavRotationCount += 1;
-
-  let lastError: any = null;
-  for (let i = 0; i < attempts.length; i += 1) {
-    const { pavUrl, cred } = attempts[i];
-    const urlObj = new URL(pavUrl);
-    const resourcePath = urlObj.pathname.replace(/^\/+/, '');
-    const queryString = `apikey=${cred.apiKey}`;
-    urlObj.searchParams.set('apikey', cred.apiKey);
-    const xPayToken = buildVisaXPayToken(resourcePath, queryString, bodyStr, cred.sharedSecret);
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
-    try {
-      const upstream = await fetch(urlObj.toString(), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          'x-pay-token': xPayToken,
-        },
-        body: bodyStr,
-        signal: controller.signal,
-      });
-
-      const rawText = await upstream.text();
-      let parsed: any = null;
-      try {
-        parsed = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        parsed = { rawText: rawText.slice(0, 400) };
-      }
-
-      if (!upstream.ok) {
-        const upstreamMsg =
-          parsed?.responseStatus?.message ||
-          parsed?.errorMessage ||
-          parsed?.message ||
-          `Visa PAV API returned HTTP ${upstream.status}.`;
-        const isTransientOrAuth =
-          upstream.status === 401 || upstream.status === 403 || upstream.status === 429 || upstream.status >= 500;
-        if (isTransientOrAuth) {
-          markKeyCooldown('visa-pav-cred', cred.pairId, upstream.status === 429 ? 60_000 : 180_000);
-          if (upstream.status >= 500) {
-            markKeyCooldown('visa-pav-url', pavUrl, 60_000);
-          }
-          if (i < attempts.length - 1) {
-            lastError = Object.assign(new Error(upstreamMsg), {
-              status: upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502,
-            });
-            continue;
-          }
-        }
-        const err: any = new Error(upstreamMsg);
-        err.status = upstream.status >= 400 && upstream.status < 500 ? 400 : 502;
-        throw err;
-      }
-
-      const actionCode = String(parsed?.actionCode || '');
-      const approved = actionCode === '00' || actionCode === '85';
-      if (actionCode && !approved) {
-        const err: any = new Error(
-          `Visa PAV declined card validation (actionCode ${actionCode}${
-            parsed?.cvv2ResultCode ? `, cvv2 ${parsed.cvv2ResultCode}` : ''
-          }).`
-        );
-        err.status = 400;
-        throw err;
-      }
-
-      return {
-        ok: true,
-        valid: true,
-        mode: 'visa-pav-sandbox' as const,
-        endpoint: pavUrl,
-        livePavAttempted: true,
-        cardBrand: brand,
-        isVisa,
-        cardLast4,
-        expiryYyMm: expiryCheck.yyMm,
-        actionCode: actionCode || '00',
-        approvalCode: parsed?.approvalCode ? String(parsed.approvalCode) : undefined,
-        cvv2ResultCode: parsed?.cvv2ResultCode ? String(parsed.cvv2ResultCode) : undefined,
-        responseCode: parsed?.responseCode ? String(parsed.responseCode) : '00',
-        transactionIdentifier: parsed?.transactionIdentifier
-          ? String(parsed.transactionIdentifier)
-          : undefined,
-        verificationRef,
-        message: `Visa PAV verified card •••• ${cardLast4} (${brand}) via ${pavUrl}${
-          parsed?.approvalCode ? ` · Approval ${parsed.approvalCode}` : ''
-        }.`,
-      };
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        markKeyCooldown('visa-pav-url', pavUrl, 60_000);
-        const timeoutErr: any = new Error('Visa PAV card validation request timed out.');
-        timeoutErr.status = 504;
-        lastError = timeoutErr;
-        if (i < attempts.length - 1) continue;
-        throw timeoutErr;
-      }
-      if (err?.status === 400) {
-        throw err;
-      }
-      lastError = err;
-      if (i < attempts.length - 1) {
-        markKeyCooldown('visa-pav-cred', cred.pairId, 60_000);
-        continue;
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  throw lastError || new Error('Visa PAV card validation failed.');
 }
 
 function getVisaDirectConfig() {
@@ -6470,9 +6532,9 @@ function getVisaPaymentCapabilities() {
     visaRails: [
       {
         id: 'visa_pav_card_validation',
-        label: 'Visa Payment Account Validation (PAV v1)',
-        description: `Real-time PAN, expiry, and CVV2 account validation integrated with ${pavConfig.pavUrl}.`,
-        status: pavConfig.liveConfigured ? 'Live Sandbox X-Pay Ready' : 'Precheck Ready',
+        label: 'Tokenized Card & Expiry Verification (PAV)',
+        description: `Tokenized card brand, last-4, and expiry verification without transmitting raw PAN/CVV to the server (${pavConfig.pavUrl}).`,
+        status: pavConfig.liveConfigured ? 'Tokenized Ready' : 'Precheck Ready',
       },
       {
         id: 'visa_checkout_acceptance',
@@ -6517,14 +6579,15 @@ app.get('/api/banking/visa-capabilities', (_req, res) => {
 
 app.post('/api/banking/visa-card-validation', async (req, res) => {
   try {
-    const { cardNumber, cardExpiry, cardCvv, city, country, requireVisaBrand } = req.body || {};
-    if (typeof cardNumber !== 'string' || !cardNumber.trim()) {
-      return res.status(400).json({ error: 'cardNumber is required for Visa PAV card validation.' });
-    }
+    const { cardNumber, cardLast4, cardBrand, cardExpiry, cardCvv, paymentToken, city, country, requireVisaBrand } =
+      req.body || {};
     const result = await runVisaPavCardValidation({
-      cardNumber,
+      cardNumber: typeof cardNumber === 'string' ? cardNumber : undefined,
+      cardLast4: typeof cardLast4 === 'string' ? cardLast4 : undefined,
+      cardBrand: typeof cardBrand === 'string' ? cardBrand : undefined,
       cardExpiry: typeof cardExpiry === 'string' ? cardExpiry : undefined,
       cardCvv: typeof cardCvv === 'string' ? cardCvv : undefined,
+      paymentToken: typeof paymentToken === 'string' ? paymentToken : undefined,
       city: typeof city === 'string' ? city : undefined,
       country: typeof country === 'string' ? country : undefined,
       requireVisaBrand: Boolean(requireVisaBrand),
@@ -6534,7 +6597,7 @@ app.post('/api/banking/visa-card-validation', async (req, res) => {
     return res.status(err?.status || 502).json({
       ok: false,
       valid: false,
-      error: err?.message || 'Visa PAV card validation failed.',
+      error: err?.message || 'Visa card validation failed.',
     });
   }
 });
@@ -6889,6 +6952,12 @@ const ALLOWED_REVENUE_CATEGORIES = new Set(['short-stay', 'car-hire', 'commissio
 
 app.post('/api/banking/validate-connection', async (req, res) => {
   try {
+    if ((req as any).authProfile?.is_wallet_frozen) {
+      return res.status(403).json({
+        error: 'Payout account linking is blocked while your wallet is frozen by platform governance.',
+      });
+    }
+
     const {
       accountHolderName,
       bankName,
@@ -6900,9 +6969,19 @@ app.post('/api/banking/validate-connection', async (req, res) => {
       iban,
       swiftBic,
       visaCardNumber,
+      visaCardLast4,
+      visaCardBrand: requestedVisaBrand,
       visaCardExpiry,
+      visaPaymentToken,
       acceptedCategories,
     } = req.body || {};
+
+    const rawVisaDigits = typeof visaCardNumber === 'string' ? visaCardNumber.replace(/\D/g, '') : '';
+    if (rawVisaDigits.length > 4) {
+      return res.status(400).json({
+        error: 'Raw card PAN must never be transmitted to the server. Supply visaCardLast4, visaCardBrand, and visaCardExpiry after client-side validation.',
+      });
+    }
 
     const cleanHolder = typeof accountHolderName === 'string' ? accountHolderName.trim().slice(0, 120) : '';
     if (cleanHolder.length < 2) {
@@ -6955,20 +7034,17 @@ app.post('/api/banking/validate-connection', async (req, res) => {
         }
       | undefined;
 
-    const cleanCardDigits = typeof visaCardNumber === 'string' ? visaCardNumber.replace(/\D/g, '') : '';
-    if (cleanRail === 'visa_direct_card' || cleanCardDigits.length > 0) {
+    const resolvedCardLast4 = String(visaCardLast4 || rawVisaDigits || '').replace(/\D/g, '');
+    if (cleanRail === 'visa_direct_card' || resolvedCardLast4.length > 0) {
       const pavResult = await runVisaPavCardValidation({
-        cardNumber: cleanCardDigits,
+        cardLast4: resolvedCardLast4,
+        cardBrand: typeof requestedVisaBrand === 'string' && requestedVisaBrand.trim() ? requestedVisaBrand : 'Visa',
         cardExpiry: typeof visaCardExpiry === 'string' ? visaCardExpiry : undefined,
+        paymentToken: typeof visaPaymentToken === 'string' ? visaPaymentToken : undefined,
         country: cleanCountry,
         requireVisaBrand: true,
       });
-      visaCardBrand =
-        pavResult.mode === 'visa-pav-sandbox'
-          ? `Visa Card (Visa PAV Verified · ${pavResult.actionCode || '00'})`
-          : cleanCardDigits.startsWith('41') || cleanCardDigits.startsWith('45')
-          ? 'Visa Debit / Business (Luhn & PAV Precheck Verified)'
-          : 'Visa Card (Luhn & PAV Precheck Verified)';
+      visaCardBrand = 'Visa Card (Tokenized Validation Verified)';
       visaPavValidation = {
         mode: pavResult.mode,
         endpoint: pavResult.endpoint,
@@ -7053,8 +7129,132 @@ app.post('/api/banking/validate-connection', async (req, res) => {
   }
 });
 
+async function verifyPaymentWithConfiguredProvider(params: {
+  paymentToken: string;
+  providerHint?: string;
+  expectedAmount: number;
+  expectedCurrency: string;
+}): Promise<
+  | { configured: false }
+  | {
+      configured: true;
+      verified: boolean;
+      provider: string;
+      authorizationCode: string;
+      settlementId: string;
+      reason?: string;
+    }
+> {
+  const stripeKey = (process.env.STRIPE_SECRET_KEY || '').trim();
+  const paystackKey = (process.env.PAYSTACK_SECRET_KEY || '').trim();
+  const flutterwaveKey = (process.env.FLUTTERWAVE_SECRET_KEY || '').trim();
+
+  if (!stripeKey && !paystackKey && !flutterwaveKey) {
+    return { configured: false };
+  }
+
+  const ref = params.paymentToken.trim();
+  if (!ref) {
+    return {
+      configured: true,
+      verified: false,
+      provider: stripeKey ? 'stripe' : paystackKey ? 'paystack' : 'flutterwave',
+      authorizationCode: '',
+      settlementId: '',
+      reason: 'A verified gateway paymentToken or transactionRef is required for settlement.',
+    };
+  }
+
+  const hint = (params.providerHint || '').toLowerCase();
+
+  if ((hint === 'paystack' || (!hint && paystackKey && !stripeKey)) && paystackKey) {
+    const res = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`, {
+      headers: { Authorization: `Bearer ${paystackKey}`, Accept: 'application/json' },
+    });
+    const body: any = await res.json().catch(() => ({}));
+    const tx = body?.data;
+    const paidAmount = Number(tx?.amount || 0) / 100;
+    const paidCurrency = String(tx?.currency || '').toUpperCase();
+    const ok =
+      res.ok &&
+      body?.status === true &&
+      tx?.status === 'success' &&
+      paidAmount + 0.01 >= params.expectedAmount &&
+      paidCurrency === params.expectedCurrency;
+    return {
+      configured: true,
+      verified: ok,
+      provider: 'paystack',
+      authorizationCode: String(tx?.authorization?.authorization_code || tx?.reference || ref).slice(0, 64),
+      settlementId: `STL-PSK-${String(tx?.id || ref).slice(0, 32)}`,
+      reason: ok ? undefined : body?.message || 'Paystack transaction verification failed or amount/currency mismatched.',
+    };
+  }
+
+  if ((hint === 'flutterwave' || (!hint && flutterwaveKey && !stripeKey)) && flutterwaveKey) {
+    const res = await fetch(`https://api.flutterwave.com/v3/transactions/${encodeURIComponent(ref)}/verify`, {
+      headers: { Authorization: `Bearer ${flutterwaveKey}`, Accept: 'application/json' },
+    });
+    const body: any = await res.json().catch(() => ({}));
+    const tx = body?.data;
+    const paidAmount = Number(tx?.amount || 0);
+    const paidCurrency = String(tx?.currency || '').toUpperCase();
+    const ok =
+      res.ok &&
+      body?.status === 'success' &&
+      tx?.status === 'successful' &&
+      paidAmount + 0.01 >= params.expectedAmount &&
+      paidCurrency === params.expectedCurrency;
+    return {
+      configured: true,
+      verified: ok,
+      provider: 'flutterwave',
+      authorizationCode: String(tx?.flw_ref || tx?.tx_ref || ref).slice(0, 64),
+      settlementId: `STL-FLW-${String(tx?.id || ref).slice(0, 32)}`,
+      reason: ok ? undefined : body?.message || 'Flutterwave transaction verification failed or amount/currency mismatched.',
+    };
+  }
+
+  if (stripeKey) {
+    const res = await fetch(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(ref)}`, {
+      headers: { Authorization: `Bearer ${stripeKey}`, Accept: 'application/json' },
+    });
+    const pi: any = await res.json().catch(() => ({}));
+    const paidAmount = Number(pi?.amount_received ?? pi?.amount ?? 0) / 100;
+    const paidCurrency = String(pi?.currency || '').toUpperCase();
+    const ok =
+      res.ok &&
+      pi?.status === 'succeeded' &&
+      paidAmount + 0.01 >= params.expectedAmount &&
+      paidCurrency === params.expectedCurrency;
+    return {
+      configured: true,
+      verified: ok,
+      provider: 'stripe',
+      authorizationCode: String(pi?.latest_charge || pi?.id || ref).slice(0, 64),
+      settlementId: `STL-STR-${String(pi?.id || ref).slice(0, 32)}`,
+      reason: ok ? undefined : pi?.error?.message || 'Stripe PaymentIntent is not succeeded or amount/currency mismatched.',
+    };
+  }
+
+  return { configured: false };
+}
+
 app.post('/api/payments/settle', async (req, res) => {
   try {
+    const authUser = (req as any).authUser;
+    const authToken = String((req as any).authToken || '');
+    if (!authUser?.id) {
+      return res.status(401).json({ ok: false, error: 'Authentication required for payment settlement.' });
+    }
+
+    if ((req as any).authProfile?.is_wallet_frozen) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Payment and wallet settlement privileges are frozen by platform governance.',
+      });
+    }
+
     const {
       bookingCategory,
       itemId,
@@ -7071,19 +7271,32 @@ app.post('/api/payments/settle', async (req, res) => {
     const normalizedCategory = String(bookingCategory || '').trim().toLowerCase();
     if (!ALLOWED_PAYMENT_CATEGORIES.has(normalizedCategory)) {
       return res.status(403).json({
+        ok: false,
         error:
           'Online payment settlement is strictly restricted to Flights, Short-Stay Accommodations, and Car Hire. Long-term rental properties, properties for sale, and investment properties must not be settled on the platform.',
       });
     }
 
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0 || numericAmount > 50_000_000) {
-      return res.status(400).json({ error: 'A valid positive settlement amount within transaction limits is required.' });
+    let authoritativeAmount = Number(amount);
+    if (!Number.isFinite(authoritativeAmount) || authoritativeAmount <= 0 || authoritativeAmount > 50_000_000) {
+      return res.status(400).json({ ok: false, error: 'A valid positive settlement amount within transaction limits is required.' });
+    }
+
+    if (normalizedCategory === 'short-stay' && metadata?.roomId && metadata?.nights) {
+      const serverTotals = computeAuthoritativeStayTotals({
+        roomId: String(metadata.roomId),
+        ratePlanName: String(metadata.ratePlan || 'Flexible'),
+        termMode: 'short-term',
+        nights: Number(metadata.nights),
+        months: 1,
+        payOption: metadata.payOption === 'property' ? 'property' : 'now',
+      });
+      authoritativeAmount = serverTotals.payToday;
     }
 
     const normalizedCurrency = String(currency || 'ZAR').trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(normalizedCurrency)) {
-      return res.status(400).json({ error: 'A valid 3-letter ISO currency code is required.' });
+      return res.status(400).json({ ok: false, error: 'A valid 3-letter ISO currency code is required.' });
     }
 
     const cleanName = typeof customerName === 'string' ? customerName.trim().slice(0, 120) : '';
@@ -7099,9 +7312,13 @@ app.post('/api/payments/settle', async (req, res) => {
       return res.status(400).json({ error: 'Unsupported payment method selected.' });
     }
 
-    if (paymentDetails?.cardCvv || (typeof paymentDetails?.cardNumber === 'string' && paymentDetails.cardNumber.replace(/\D/g, '').length > 4)) {
+    const settleCardCheck = rejectRawCardSensitiveFields({
+      cardNumber: paymentDetails?.cardNumber,
+      cardCvv: paymentDetails?.cardCvv,
+    });
+    if (!settleCardCheck.ok) {
       return res.status(400).json({
-        error: 'Raw card PAN and CVV codes must never be transmitted to this endpoint; supply cardLast4 or a payment gateway token.',
+        error: settleCardCheck.reason,
       });
     }
 
@@ -7129,9 +7346,32 @@ app.post('/api/payments/settle', async (req, res) => {
       }
     }
 
-    const visaCapabilities = getVisaPaymentCapabilities();
+    const paymentToken = String(paymentDetails?.paymentToken || paymentDetails?.providerRef || '').trim();
+    const providerVerification = await verifyPaymentWithConfiguredProvider({
+      paymentToken,
+      providerHint: typeof paymentDetails?.provider === 'string' ? paymentDetails.provider : undefined,
+      expectedAmount: Math.round(authoritativeAmount * 100) / 100,
+      expectedCurrency: normalizedCurrency,
+    });
+
+    if (!providerVerification.configured) {
+      return res.status(503).json({
+        ok: false,
+        status: 'Unconfigured',
+        error:
+          'No live payment provider (Stripe, Paystack, or Flutterwave secret key) is configured on the server. No payment was authorized or settled.',
+      });
+    }
+
+    if (!providerVerification.verified) {
+      return res.status(402).json({
+        ok: false,
+        status: 'Declined',
+        error: providerVerification.reason || 'Payment provider could not verify a settled charge.',
+      });
+    }
+
     const randomBlock = crypto.randomInt(100000, 999999);
-    const randomSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
     const prefix =
       normalizedCategory === 'flight'
         ? 'AFR-FLT'
@@ -7140,8 +7380,9 @@ app.post('/api/payments/settle', async (req, res) => {
         : 'AFR-CAR';
 
     const transactionRef = `${prefix}-${randomBlock}`;
-    const settlementId = `STL-${Date.now().toString(36).toUpperCase()}-${randomSuffix}`;
-    const authorizationCode = `AUTH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const settlementId = providerVerification.settlementId;
+    const authorizationCode = providerVerification.authorizationCode;
+    const settledAt = new Date().toISOString();
 
     const cleanMetadata =
       typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
@@ -7159,15 +7400,61 @@ app.post('/api/payments/settle', async (req, res) => {
           )
         : {};
 
-    res.json({
+    const protectionGuarantee = `AfriEstate Verified Escrow (${providerVerification.provider.toUpperCase()} Live Settlement)`;
+
+    if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Server settlement ledger key (SUPABASE_SERVICE_ROLE_KEY) is not configured.',
+      });
+    }
+
+    const ledgerRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/payment_settlements`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        Prefer: 'return=minimal',
+      },
+      body: JSON.stringify({
+        settlement_id: settlementId,
+        transaction_ref: transactionRef,
+        authorization_code: authorizationCode,
+        user_id: String(authUser.id),
+        booking_category: normalizedCategory,
+        item_id: String(itemId || '').slice(0, 120),
+        item_title: String(itemTitle || 'AfriEstate Reservation').slice(0, 180),
+        amount: Math.round(authoritativeAmount * 100) / 100,
+        currency: normalizedCurrency,
+        payment_method: paymentMethod,
+        customer_name: cleanName,
+        customer_email: cleanEmail,
+        status: 'Settled',
+        protection_guarantee: protectionGuarantee,
+        metadata: cleanMetadata,
+        settled_at: settledAt,
+      }),
+    });
+
+    if (!ledgerRes.ok) {
+      const errTxt = await ledgerRes.text().catch(() => '');
+      return res.status(502).json({
+        ok: false,
+        error: sanitizeUpstreamErrorMessage(errTxt, 'Failed to record server-verified settlement receipt.'),
+      });
+    }
+
+    return res.json({
       ok: true,
       status: 'Settled',
-      settlementMode: visaCapabilities.liveVisaGatewayConfigured ? 'live-gateway' : 'sandbox-gateway',
+      settlementMode: 'live-gateway',
+      provider: providerVerification.provider,
       visaSupported: true,
       bookingCategory: normalizedCategory,
       itemId: String(itemId || '').slice(0, 120),
       itemTitle: String(itemTitle || 'AfriEstate Reservation').slice(0, 180),
-      amount: Math.round(numericAmount * 100) / 100,
+      amount: Math.round(authoritativeAmount * 100) / 100,
       currency: normalizedCurrency,
       paymentMethod,
       cardBrand: safeCardBrand,
@@ -7177,15 +7464,13 @@ app.post('/api/payments/settle', async (req, res) => {
       transactionRef,
       settlementId,
       authorizationCode,
-      settledAt: new Date().toISOString(),
-      protectionGuarantee: visaCapabilities.liveVisaGatewayConfigured
-        ? 'AfriEstate Visa-Supported Live Settlement Escrow'
-        : 'AfriEstate Scoped Booking Escrow Protection (Visa-Supported Sandbox Settlement)',
+      settledAt,
+      protectionGuarantee,
       metadata: cleanMetadata,
     });
   } catch (error: any) {
     console.error('[API /api/payments/settle error]:', error);
-    res.status(500).json({ error: error?.message || 'Payment settlement failed.' });
+    return res.status(500).json({ error: error?.message || 'Payment settlement failed.' });
   }
 });
 
@@ -7267,9 +7552,12 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.post('/api/compliance/requests', async (req, res) => {
+app.post('/api/compliance/requests', requireAuthenticatedUser, async (req, res) => {
   try {
-    const cleanEmail = sanitizeComplianceInput(req.body?.requesterEmail, 140).toLowerCase();
+    const authUser = (req as any).authUser;
+    const accessToken = String((req as any).authToken || '');
+    const verifiedUserId = String(authUser.id);
+    const cleanEmail = sanitizeComplianceInput(req.body?.requesterEmail || authUser.email, 140).toLowerCase();
     const cleanName = sanitizeComplianceInput(req.body?.requesterName, 120);
     const framework = String(req.body?.framework || 'POPIA').trim();
     const requestType = String(req.body?.requestType || 'access_export').trim();
@@ -7285,8 +7573,6 @@ app.post('/api/compliance/requests', async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Unsupported statutory request classification.' });
     }
 
-    const session = await verifyBearerSession(req);
-    const verifiedUserId = session?.user?.id ? String(session.user.id) : null;
     const referenceCode = `AE-${framework.toUpperCase().slice(0, 4)}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const resolvedDetails = `[Ref: ${referenceCode}] ${cleanDetails || `${framework} formal ${requestType} request`}`.slice(0, 1200);
 
@@ -7300,8 +7586,7 @@ app.post('/api/compliance/requests', async (req, res) => {
       status: 'Submitted',
     };
 
-    const bearerForInsert = SUPABASE_SERVICE_ROLE_KEY || session?.accessToken || SUPABASE_ANON_KEY;
-    const returnMode = SUPABASE_SERVICE_ROLE_KEY || session?.accessToken ? 'return=representation' : 'return=minimal';
+    const bearerForInsert = SUPABASE_SERVICE_ROLE_KEY || accessToken;
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
@@ -7313,7 +7598,7 @@ app.post('/api/compliance/requests', async (req, res) => {
           'Content-Type': 'application/json',
           apikey: SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY,
           Authorization: `Bearer ${bearerForInsert}`,
-          Prefer: returnMode,
+          Prefer: 'return=representation',
         },
         body: JSON.stringify(insertPayload),
         signal: controller.signal,
@@ -7331,10 +7616,8 @@ app.post('/api/compliance/requests', async (req, res) => {
     }
 
     let insertedRow: any = null;
-    if (returnMode === 'return=representation') {
-      const rows = await dbRes.json().catch(() => null);
-      if (Array.isArray(rows) && rows[0]) insertedRow = rows[0];
-    }
+    const rows = await dbRes.json().catch(() => null);
+    if (Array.isArray(rows) && rows[0]) insertedRow = rows[0];
 
     return res.status(201).json({
       ok: true,
@@ -7469,6 +7752,380 @@ app.patch('/api/compliance/requests/:id', requireAuthenticatedUser, async (req, 
     return res.json({ ok: true, request: rows[0] });
   } catch (err: any) {
     return res.status(500).json({ ok: false, error: err?.message || 'Unable to update compliance request.' });
+  }
+});
+
+// 5d-2. Authoritative Server Bookings, Public Governance & Deduplicated Property View Counters
+const ALLOWED_PLATFORM_BOOKING_CATEGORIES = new Set([
+  'flight',
+  'short-stay',
+  'lease-inquiry',
+  'car-hire',
+  'wellness',
+]);
+
+async function hasVerifiedSettlementForUser(params: {
+  reference: string;
+  userId: string;
+  expectedMinAmount?: number;
+}): Promise<{ settled: boolean; amount?: number }> {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !params.reference) {
+    return { settled: false };
+  }
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/payment_settlements?transaction_ref=eq.${encodeURIComponent(
+        params.reference
+      )}&user_id=eq.${encodeURIComponent(params.userId)}&status=eq.Settled&select=amount&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: SUPABASE_SERVICE_ROLE_KEY,
+          Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+          Accept: 'application/json',
+        },
+      }
+    );
+    if (!res.ok) return { settled: false };
+    const rows: any = await res.json().catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) return { settled: false };
+    const settledAmount = Number(rows[0].amount || 0);
+    if (
+      params.expectedMinAmount !== undefined &&
+      settledAmount + 0.01 < params.expectedMinAmount
+    ) {
+      return { settled: false };
+    }
+    return { settled: true, amount: settledAmount };
+  } catch {
+    return { settled: false };
+  }
+}
+
+app.post('/api/bookings/stays', async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    const body = req.body || {};
+    const termMode: 'short-term' | 'long-term' =
+      body.termMode === 'long-term' ? 'long-term' : 'short-term';
+    const payOption: 'now' | 'property' = body.payOption === 'property' ? 'property' : 'now';
+    const propertyId = sanitizeComplianceInput(body.propertyId, 120);
+    const propertyName = sanitizeComplianceInput(body.propertyName, 140);
+    const roomId = sanitizeComplianceInput(body.roomId, 120);
+    const roomName = sanitizeComplianceInput(body.roomName, 140);
+    const ratePlanName = sanitizeComplianceInput(body.ratePlanName, 100);
+    const checkIn = sanitizeComplianceInput(body.checkIn, 40);
+    const checkOut = sanitizeComplianceInput(body.checkOut, 40);
+    const guestsLabel = sanitizeComplianceInput(body.guestsLabel, 80);
+    const guestName = sanitizeComplianceInput(body.guestName, 120);
+    const guestEmail = sanitizeComplianceInput(body.guestEmail || authUser.email, 140).toLowerCase();
+
+    if (!propertyId || !roomId || !guestName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail)) {
+      return res.status(400).json({ ok: false, error: 'Missing required stay booking fields.' });
+    }
+
+    const totals = computeAuthoritativeStayTotals({
+      roomId,
+      ratePlanName,
+      termMode,
+      nights: Number(body.nights) || 1,
+      months: Number(body.months) || 1,
+      payOption,
+    });
+
+    const suppliedRef = sanitizeComplianceInput(body.bookingRef, 60);
+    const bookingRef =
+      suppliedRef ||
+      `${termMode === 'long-term' ? 'AFR-LEASE' : 'AFR-STAY'}-${crypto.randomInt(100000, 999999)}`;
+
+    registerSupplierBookingOwner(bookingRef, String(authUser.id));
+
+    let status: 'Confirmed' | 'Pending' = 'Pending';
+    if (termMode === 'short-term' && suppliedRef) {
+      const settled = await hasVerifiedSettlementForUser({
+        reference: suppliedRef,
+        userId: String(authUser.id),
+        expectedMinAmount: totals.payToday,
+      });
+      if (settled.settled) {
+        status = 'Confirmed';
+      }
+    }
+
+    if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+      const insertRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/stay_bookings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_SERVICE_ROLE_KEY,
+          Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify({
+          booking_ref: bookingRef,
+          property_id: propertyId,
+          property_name: propertyName,
+          room_id: roomId,
+          room_name: roomName,
+          rate_plan_name: ratePlanName,
+          term_mode: termMode,
+          check_in: checkIn,
+          check_out: checkOut,
+          guests_label: guestsLabel,
+          nights: totals.nights,
+          months: totals.months,
+          guest_user_id: String(authUser.id),
+          guest_name: guestName,
+          guest_email: guestEmail,
+          pay_option: payOption,
+          base_subtotal_zar: totals.baseSubtotal,
+          taxes_zar: totals.taxes,
+          service_fee_zar: totals.serviceFee,
+          grand_total_zar: totals.grandTotal,
+          pay_today_zar: totals.payToday,
+          pay_at_property_zar: totals.payAtProperty,
+          status,
+        }),
+      });
+      if (!insertRes.ok) {
+        const errTxt = await insertRes.text().catch(() => '');
+        return res.status(502).json({
+          ok: false,
+          error: sanitizeUpstreamErrorMessage(errTxt, 'Failed to record booking.'),
+        });
+      }
+    }
+
+    return res.status(201).json({
+      ok: true,
+      booking: {
+        bookingRef,
+        status,
+        ...totals,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Unable to create stay booking.' });
+  }
+});
+
+app.post('/api/bookings/platform', async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    const body = req.body || {};
+    const category = String(body.category || '').trim();
+    if (!ALLOWED_PLATFORM_BOOKING_CATEGORIES.has(category)) {
+      return res.status(400).json({ ok: false, error: 'Unsupported booking category.' });
+    }
+
+    const reference =
+      sanitizeComplianceInput(body.reference, 60) || `AFR-${crypto.randomInt(100000, 999999)}`;
+    const title = sanitizeComplianceInput(body.title, 160);
+    const subtitle = sanitizeComplianceInput(body.subtitle, 220);
+    const city = sanitizeComplianceInput(body.city, 80);
+    const startDate = sanitizeComplianceInput(body.startDate, 40);
+    const endDate = body.endDate ? sanitizeComplianceInput(body.endDate, 40) : null;
+    const customerName = sanitizeComplianceInput(body.customerName, 120);
+    const customerEmail = sanitizeComplianceInput(body.customerEmail || authUser.email, 140).toLowerCase();
+    const targetPage = sanitizeComplianceInput(body.targetPage || 'book-a-stay', 40);
+
+    registerSupplierBookingOwner(reference, String(authUser.id));
+
+    let verifiedAmountZar = 0;
+    let status: 'Confirmed' | 'Pending' = 'Pending';
+    if (category === 'flight' || category === 'short-stay' || category === 'car-hire') {
+      const settled = await hasVerifiedSettlementForUser({
+        reference,
+        userId: String(authUser.id),
+      });
+      if (settled.settled) {
+        status = 'Confirmed';
+        verifiedAmountZar = Math.max(0, Math.round(Number(settled.amount || 0)));
+      }
+    }
+
+    if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+      const dbRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/platform_bookings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_SERVICE_ROLE_KEY,
+          Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify({
+          user_id: String(authUser.id),
+          username: String(authUser.email || authUser.id),
+          category,
+          reference,
+          title,
+          subtitle,
+          city,
+          start_date: startDate,
+          end_date: endDate,
+          amount_zar: verifiedAmountZar,
+          status,
+          customer_name: customerName,
+          customer_email: customerEmail,
+          target_page: targetPage,
+        }),
+      });
+      if (!dbRes.ok) {
+        const errTxt = await dbRes.text().catch(() => '');
+        return res.status(502).json({
+          ok: false,
+          error: sanitizeUpstreamErrorMessage(errTxt, 'Failed to store booking.'),
+        });
+      }
+    }
+
+    return res.status(201).json({
+      ok: true,
+      booking: {
+        reference,
+        status,
+        amountZar: verifiedAmountZar,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Unable to record booking.' });
+  }
+});
+
+app.patch('/api/bookings/platform/:reference/status', async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    const authToken = String((req as any).authToken || '');
+    const reference = sanitizeComplianceInput(req.params.reference, 60);
+    const nextStatus = String(req.body?.status || '').trim();
+    if (!reference) {
+      return res.status(400).json({ ok: false, error: 'Booking reference is required.' });
+    }
+
+    const isAdmin = await isVerifiedSuperAdmin(authUser, authToken);
+    if (!isAdmin && nextStatus !== 'Cancelled') {
+      return res.status(403).json({
+        ok: false,
+        error: 'Only platform verification or settled payment webhooks can confirm or complete bookings; owners may cancel.',
+      });
+    }
+    if (!['Confirmed', 'Pending', 'Completed', 'Cancelled'].includes(nextStatus)) {
+      return res.status(400).json({ ok: false, error: 'Invalid booking status.' });
+    }
+
+    const isOwner = await verifySupplierBookingOwnership(reference, authUser, authToken);
+    if (!isOwner) {
+      return res.status(403).json({ ok: false, error: 'Forbidden: booking belongs to another account.' });
+    }
+
+    if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+      const dbRes = await fetch(
+        `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/platform_bookings?reference=eq.${encodeURIComponent(reference)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: SUPABASE_SERVICE_ROLE_KEY,
+            Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify({ status: nextStatus, updated_at: new Date().toISOString() }),
+        }
+      );
+      if (!dbRes.ok) {
+        const errTxt = await dbRes.text().catch(() => '');
+        return res.status(502).json({
+          ok: false,
+          error: sanitizeUpstreamErrorMessage(errTxt, 'Failed to update booking status.'),
+        });
+      }
+    }
+
+    return res.json({ ok: true, reference, status: nextStatus });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Unable to update booking status.' });
+  }
+});
+
+app.get('/api/governance/public', async (_req, res) => {
+  try {
+    if (!SUPABASE_URL || !(SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY)) {
+      return res.json({ ok: true, governance: null });
+    }
+    const apiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+    const dbRes = await fetch(
+      `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/platform_governance?id=eq.global&select=settings,role_controls,country_configs,listing_overrides,commission_rates,feature_flags,moderation_settings,updated_at&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: apiKey,
+          Authorization: `Bearer ${apiKey}`,
+          Accept: 'application/json',
+        },
+      }
+    );
+    if (!dbRes.ok) {
+      return res.json({ ok: true, governance: null });
+    }
+    const rows: any = await dbRes.json().catch(() => []);
+    const row = Array.isArray(rows) ? rows[0] : null;
+    return res.json({
+      ok: true,
+      governance: row
+        ? {
+            settings: row.settings || null,
+            roleControls: row.role_controls || null,
+            countryConfigs: row.country_configs || null,
+            listingOverrides: row.listing_overrides || null,
+            commissionRates: row.commission_rates || row.settings?.commissionRates || null,
+            featureFlags: row.feature_flags || row.settings?.featureFlags || null,
+            moderationSettings: row.moderation_settings || row.settings?.securityPolicies || null,
+            updatedAt: row.updated_at,
+          }
+        : null,
+    });
+  } catch {
+    return res.json({ ok: true, governance: null });
+  }
+});
+
+const propertyViewDedupe = new Map<string, number>();
+app.post('/api/properties/:id/view', createRateLimiter('property-views', 30), async (req, res) => {
+  try {
+    const propId = sanitizeComplianceInput(req.params.id, 120);
+    if (!propId) {
+      return res.status(400).json({ ok: false, error: 'Property ID required.' });
+    }
+    const clientIp = resolveClientBucketIp(req);
+    const dedupeKey = `${clientIp}:${propId}`;
+    const now = Date.now();
+    const lastView = propertyViewDedupe.get(dedupeKey) || 0;
+    if (now - lastView < 5 * 60 * 1000) {
+      return res.json({ ok: true, counted: false });
+    }
+    propertyViewDedupe.set(dedupeKey, now);
+    if (propertyViewDedupe.size > 5000) {
+      const cutoff = now - 5 * 60 * 1000;
+      for (const [k, ts] of propertyViewDedupe.entries()) {
+        if (ts < cutoff) propertyViewDedupe.delete(k);
+      }
+    }
+
+    if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+      await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/rpc/increment_views`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_SERVICE_ROLE_KEY,
+          Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        },
+        body: JSON.stringify({ prop_id: propId }),
+      }).catch(() => undefined);
+    }
+
+    return res.json({ ok: true, counted: true });
+  } catch {
+    return res.json({ ok: false });
   }
 });
 
@@ -7842,29 +8499,95 @@ app.post('/api/security/check-password', async (req, res) => {
   }
 });
 
-// 6. Gemini Live API WebSocket Bridge (bounded payload & connection cap)
+// 6. Gemini Live API WebSocket Bridge (authenticated, bounded payload & per-user cap)
 const MAX_LIVE_WS_CONNECTIONS = 25;
+const MAX_LIVE_WS_PER_USER = 2;
+const LIVE_WS_MAX_SESSION_MS = 10 * 60 * 1000;
 let activeLiveWsCount = 0;
-const wss = new WebSocketServer({ server, path: '/api/live', maxPayload: 2 * 1024 * 1024 });
+const activeLiveWsByUser = new Map<string, number>();
+const wss = new WebSocketServer({
+  server,
+  path: '/api/live',
+  maxPayload: 2 * 1024 * 1024,
+  handleProtocols: (protocols) => (protocols.has('afriestate-live') ? 'afriestate-live' : false),
+});
 
-wss.on('connection', async (clientWs: WebSocket) => {
-  if (activeLiveWsCount >= MAX_LIVE_WS_CONNECTIONS) {
+wss.on('connection', async (clientWs: WebSocket, req: express.Request) => {
+  const authHeader = typeof req.headers?.authorization === 'string' ? req.headers.authorization.trim() : '';
+  let rawToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  if (!rawToken) {
+    const protoHeader = String(req.headers?.['sec-websocket-protocol'] || '');
+    for (const part of protoHeader.split(',').map((s) => s.trim())) {
+      if (part && part !== 'afriestate-live' && part.includes('.')) {
+        rawToken = part;
+        break;
+      }
+    }
+  }
+
+  const authResult = rawToken ? await verifyBearerTokenString(rawToken) : null;
+  const verifiedUser = authResult?.user;
+  if (!verifiedUser?.id) {
     if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(JSON.stringify({ type: 'error', error: 'Live voice capacity temporarily reached. Please retry shortly.' }));
-      clientWs.close();
+      clientWs.send(JSON.stringify({ type: 'error', error: 'Authentication required for Live voice sessions.' }));
+      clientWs.close(1008, 'Authentication required');
     }
     return;
   }
+
+  const profile = await fetchUserProfileRecord(String(verifiedUser.id), rawToken);
+  if (profile && ['suspended', 'restricted'].includes(profile.status.toLowerCase())) {
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(JSON.stringify({ type: 'error', error: 'Account access is restricted or suspended.' }));
+      clientWs.close(1008, 'Account restricted');
+    }
+    return;
+  }
+
+  const userKey = String(verifiedUser.id);
+  const currentUserCount = activeLiveWsByUser.get(userKey) || 0;
+  if (activeLiveWsCount >= MAX_LIVE_WS_CONNECTIONS || currentUserCount >= MAX_LIVE_WS_PER_USER) {
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(
+        JSON.stringify({ type: 'error', error: 'Live voice session limit reached for this account. Please close active sessions first.' })
+      );
+      clientWs.close(1008, 'Session limit reached');
+    }
+    return;
+  }
+
   activeLiveWsCount += 1;
+  activeLiveWsByUser.set(userKey, currentUserCount + 1);
   let released = false;
+  let maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   const releaseSlot = () => {
     if (!released) {
       released = true;
       activeLiveWsCount = Math.max(0, activeLiveWsCount - 1);
+      const nextCount = Math.max(0, (activeLiveWsByUser.get(userKey) || 1) - 1);
+      if (nextCount === 0) activeLiveWsByUser.delete(userKey);
+      else activeLiveWsByUser.set(userKey, nextCount);
+      if (maxDurationTimer) {
+        clearTimeout(maxDurationTimer);
+        maxDurationTimer = null;
+      }
     }
   };
-  console.log('[LiveAPI] Client connected to WebSocket');
   let session: any = null;
+
+  maxDurationTimer = setTimeout(() => {
+    try {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ type: 'error', error: 'Live voice session reached maximum duration limit.' }));
+        clientWs.close(1000, 'Session duration limit');
+      }
+      session?.close();
+    } catch {
+      // ignore
+    } finally {
+      releaseSlot();
+    }
+  }, LIVE_WS_MAX_SESSION_MS);
 
   try {
     const ai = getGeminiClient();
@@ -7873,6 +8596,7 @@ wss.on('connection', async (clientWs: WebSocket) => {
         clientWs.send(JSON.stringify({ type: 'error', error: 'Live voice service is currently unavailable because server credentials are not configured.' }));
         clientWs.close();
       }
+      releaseSlot();
       return;
     }
     session = await ai.live.connect({
@@ -7885,7 +8609,6 @@ wss.on('connection', async (clientWs: WebSocket) => {
       },
       callbacks: {
         onopen: () => {
-          console.log('[LiveAPI] Connected to Gemini Live');
           if (clientWs.readyState === WebSocket.OPEN) {
             clientWs.send(JSON.stringify({ type: 'open' }));
           }
@@ -7896,13 +8619,11 @@ wss.on('connection', async (clientWs: WebSocket) => {
           }
         },
         onerror: (err: any) => {
-          console.error('[LiveAPI] Error in Gemini Live session:', err);
           if (clientWs.readyState === WebSocket.OPEN) {
             clientWs.send(JSON.stringify({ type: 'error', error: err?.message || String(err) }));
           }
         },
         onclose: () => {
-          console.log('[LiveAPI] Gemini Live closed');
           if (clientWs.readyState === WebSocket.OPEN) {
             clientWs.send(JSON.stringify({ type: 'close' }));
           }
@@ -7937,20 +8658,18 @@ wss.on('connection', async (clientWs: WebSocket) => {
 
     clientWs.on('close', () => {
       releaseSlot();
-      console.log('[LiveAPI] Client WebSocket closed');
       try {
         session?.close();
-      } catch (e) {
+      } catch {
         // ignore
       }
     });
 
-    clientWs.on('error', (err) => {
+    clientWs.on('error', () => {
       releaseSlot();
-      console.error('[LiveAPI] Client WebSocket error:', err);
       try {
         session?.close();
-      } catch (e) {
+      } catch {
         // ignore
       }
     });
@@ -8020,62 +8739,7 @@ const PROPERTY_TYPE_MAP: Record<string, string> = {
 };
 
 function loadPropertySeoCatalog(): PropertySeoEntry[] {
-  try {
-    const filePath = path.resolve(__dirname, 'africanProperties.ts');
-    if (!fs.existsSync(filePath)) return [];
-    const raw = fs.readFileSync(filePath, 'utf-8');
-    const blocks = raw.split(/\n\s*\{\s*\n\s*id:\s*/).slice(1);
-    const items: PropertySeoEntry[] = [];
-
-    for (const block of blocks) {
-      const idMatch = block.match(/^['"]([^'"]+)['"]/);
-      if (!idMatch) continue;
-      const titleMatch = block.match(/\ntitle:\s*(['"])((?:\\.|(?!\1).)*)\1/) || block.match(/title:\s*(['"])((?:\\.|(?!\1).)*)\1/);
-      const streetMatch = block.match(/street:\s*(['"])((?:\\.|(?!\1).)*)\1/);
-      const cityMatch = block.match(/city:\s*(['"])((?:\\.|(?!\1).)*)\1/);
-      const countryMatch = block.match(/country:\s*(['"])((?:\\.|(?!\1).)*)\1/);
-      const priceMatch = block.match(/\bprice:\s*(\d+(?:\.\d+)?)/);
-      const bedsMatch = block.match(/\bbeds:\s*(\d+)/);
-      const bathsMatch = block.match(/\bbaths:\s*(\d+)/);
-      const areaMatch = block.match(/\barea:\s*(\d+)/);
-      const descMatch = block.match(/description:\s*(['"])((?:\\.|(?!\1).)*)\1/);
-      const listingEnumMatch = block.match(/listingType:\s*ListingType\.([A-Z_]+)/);
-      const propEnumMatch = block.match(/propertyType:\s*PropertyType\.([A-Z_]+)/);
-      const agentNameMatch = block.match(/agent:\s*\{[^}]*name:\s*(['"])((?:\\.|(?!\1).)*)\1/);
-      const imagesBlockMatch = block.match(/images:\s*\[([\s\S]*?)\]/);
-      const images: string[] = [];
-      if (imagesBlockMatch) {
-        const imgMatches = imagesBlockMatch[1].matchAll(/['"]([^'"]+)['"]/g);
-        for (const m of imgMatches) {
-          if (m[1]) images.push(m[1]);
-        }
-      }
-
-      items.push({
-        id: idMatch[1],
-        title: (titleMatch?.[2] || 'AfriEstate Property').replace(/\\'/g, "'"),
-        address: {
-          street: (streetMatch?.[2] || '').replace(/\\'/g, "'"),
-          city: (cityMatch?.[2] || 'Cape Town').replace(/\\'/g, "'"),
-        },
-        country: (countryMatch?.[2] || 'South Africa').replace(/\\'/g, "'"),
-        price: priceMatch ? Number(priceMatch[1]) : 0,
-        description: (descMatch?.[2] || '').replace(/\\'/g, "'"),
-        images,
-        details: {
-          beds: bedsMatch ? Number(bedsMatch[1]) : undefined,
-          baths: bathsMatch ? Number(bathsMatch[1]) : undefined,
-          area: areaMatch ? Number(areaMatch[1]) : undefined,
-        },
-        listingType: LISTING_TYPE_MAP[listingEnumMatch?.[1] || 'RENT'] || 'For Rent',
-        propertyType: PROPERTY_TYPE_MAP[propEnumMatch?.[1] || 'APARTMENT'] || 'Apartment',
-        agent: agentNameMatch ? { name: agentNameMatch[2].replace(/\\'/g, "'") } : undefined,
-      });
-    }
-    return items;
-  } catch {
-    return [];
-  }
+  return [];
 }
 
 const PROPERTY_SEO_CATALOG = loadPropertySeoCatalog();

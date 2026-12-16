@@ -1,11 +1,11 @@
 
-import { ALL_PROPERTIES as initialProperties, MOCK_NOTIFICATIONS } from '../constants';
+import { MOCK_NOTIFICATIONS } from '../constants';
 import type { Property, TourRequest, User, SearchFilters, Message, Review, CalendarEvent, AgentProfile, Lead, InvestorSettings, InvestmentRequest, PropertyAlert, UserDocument, Notification } from '../types';
 import { ListingType, PropertyStatus, PropertyType } from '../types';
-import type { StayPropertyProfile } from '../data/stayDetailData';
-import { FLAGSHIP_AFRICAN_GRAND_HOTEL } from '../data/stayDetailData';
-import { supabase } from './supabase';
-import { generateListingSignature, generateSecureBookingRef, sanitizeSafeUrl, sanitizeText } from './security';
+import { createDefaultStayProfileTemplate, type StayPropertyProfile } from '../data/stayDetailData';
+import { isSupabaseConfigured, supabase } from './supabase';
+import { fetchJsonStrict } from './http';
+import { generateSecureBookingRef, sanitizeSafeUrl, sanitizeText } from './security';
 import {
     getLocalAlertNotifications,
     getLocalReadAlertNotificationIds,
@@ -263,27 +263,26 @@ export const addReview = async (reviewData: Omit<Review, 'id' | 'timestamp'>): P
 };
 
 // --- Property Management ---
-export const getProperties = async (excludeMock = false): Promise<Property[]> => {
+export const getProperties = async (_excludeMock = true): Promise<Property[]> => {
     try {
+        if (!isSupabaseConfigured) {
+            return readLocalJson<Property[]>(PUBLISHED_PROPERTIES_KEY, []);
+        }
         const { data, error } = await supabase
             .from('properties')
             .select('*');
 
         if (error) {
             handleError(error, 'fetching properties');
-            return excludeMock ? readLocalJson<Property[]>(PUBLISHED_PROPERTIES_KEY, []) : mergePublishedWithBase(initialProperties);
+            return readLocalJson<Property[]>(PUBLISHED_PROPERTIES_KEY, []);
         }
 
         if (!data || data.length === 0) {
-            return excludeMock ? readLocalJson<Property[]>(PUBLISHED_PROPERTIES_KEY, []) : mergePublishedWithBase(initialProperties);
+            return readLocalJson<Property[]>(PUBLISHED_PROPERTIES_KEY, []);
         }
-
-        const curatedMap = new Map(initialProperties.map(prop => [String(prop.id), prop]));
 
         const mappedData = data.map(p => {
             const parsedImages = safeJsonParse<string[] | undefined>(p.images, undefined);
-            const curatedProp = curatedMap.get(String(p.id));
-            const hasLocalImage = Array.isArray(parsedImages) && parsedImages.some((img: string) => typeof img === 'string' && img.startsWith('/images/'));
             return {
                 ...p,
                 dateListed: p.dateListed ?? p.date_listed ?? (p.created_at ? new Date(p.created_at).getTime() : Date.now()),
@@ -322,7 +321,7 @@ export const getProperties = async (excludeMock = false): Promise<Property[]> =>
                 address: safeJsonParse(p.address, { street: '', city: '', state: '', zip: '' }),
                 details: safeJsonParse(p.details, { beds: 0, baths: 0, area: 0 }),
                 amenities: safeJsonParse(p.amenities, []),
-                images: curatedProp && !hasLocalImage ? curatedProp.images : (parsedImages || curatedProp?.images || []),
+                images: parsedImages || [],
                 agent: safeJsonParse(p.agent, { name: 'AfriEstate Agent', phone: '', email: '', avatar: '' }),
                 financials: safeJsonParse(p.financials, undefined),
             };
@@ -336,27 +335,28 @@ export const getProperties = async (excludeMock = false): Promise<Property[]> =>
         } else {
             console.warn("Failed to fetch properties from Supabase, using synced local data.", criticalErr);
         }
-        return excludeMock ? readLocalJson<Property[]>(PUBLISHED_PROPERTIES_KEY, []) : mergePublishedWithBase(initialProperties);
+        return readLocalJson<Property[]>(PUBLISHED_PROPERTIES_KEY, []);
     }
 };
 
 export const upsertPublishedProperty = async (property: Property): Promise<Property> => {
     const existingLocal = readLocalJson<Property[]>(PUBLISHED_PROPERTIES_KEY, []);
-    const sig = generateListingSignature(property.id, property.agent?.name || 'afriestate', property.price);
-    const enriched: Property = {
+    const sanitized: Property = {
         ...property,
-        verificationDetails: property.verificationDetails || {
-            verifiedDate: new Date().toISOString().split('T')[0],
-            titleDeedNumber: sig,
-            inspectionDate: new Date().toISOString().split('T')[0],
-            registryStatus: property.verified ? 'Verified Registry Record' : 'Owner Attested · Integrity Signed',
-            surveyVerified: true,
-        },
+        featured: false,
+        verified: false,
+        status: property.status === PropertyStatus.DRAFT ? PropertyStatus.DRAFT : PropertyStatus.PENDING,
+        verificationDetails: property.verificationDetails
+            ? {
+                  ...property.verificationDetails,
+                  registryStatus: 'Pending Platform Moderation',
+              }
+            : undefined,
     };
-    const nextLocal = [enriched, ...existingLocal.filter((p) => String(p.id) !== String(enriched.id))];
+    const nextLocal = [sanitized, ...existingLocal.filter((p) => String(p.id) !== String(sanitized.id))];
     writeLocalJson(PUBLISHED_PROPERTIES_KEY, nextLocal);
-    await saveProperties([enriched]);
-    return enriched;
+    await saveProperties([sanitized]);
+    return sanitized;
 };
 
 export const removePublishedProperty = async (propertyId: string): Promise<void> => {
@@ -404,8 +404,10 @@ export const publishCarRental = async (
     currentUser: User
 ): Promise<Property> => {
     const isForSale = payload.listing_mode === 'sale';
+    if (!currentUser?.id) {
+        throw new Error('Authentication required to publish a vehicle listing.');
+    }
     const id = `car_${Date.now().toString(36)}`;
-    const sig = generateListingSignature(id, currentUser.username, payload.daily_rate);
     const catLower = (payload.vehicle_category || '').toLowerCase();
     const vehicleType: Property['vehicleType'] =
         catLower.includes('luxury') ? 'Luxury' : catLower.includes('van') ? 'Van' : catLower.includes('suv') || catLower.includes('pickup') ? 'SUV' : 'Sedan';
@@ -419,7 +421,7 @@ export const publishCarRental = async (
 
     try {
         const { error } = await supabase.from('car_rentals').insert([{
-            owner_id: currentUser.id || null,
+            owner_id: currentUser.id,
             user_id: currentUser.username || currentUser.id,
             business_name: payload.business_name,
             trading_name: payload.trading_name || null,
@@ -444,7 +446,7 @@ export const publishCarRental = async (
             currency: payload.currency,
             description: payload.description,
             images: resolvedImages,
-            status: 'active',
+            status: 'pending',
         }]);
         if (error) {
             handleError(error, 'persisting vehicle listing');
@@ -492,25 +494,16 @@ export const publishCarRental = async (
         agent: {
             name: sanitizeText(payload.business_name || payload.contact_person || currentUser.username, 80),
             phone: sanitizeText(payload.mobile_number || currentUser.phone || '+27 11 000 0000', 30),
-            verified: true,
+            verified: Boolean(currentUser.isVerified),
             rating: 4.9,
             reviewCount: 1,
         },
         featured: false,
-        verified: true,
+        verified: false,
         views: 1,
-        status: PropertyStatus.ACTIVE,
+        status: PropertyStatus.PENDING,
         dateListed: Date.now(),
         saves: 0,
-        verificationDetails: {
-            verifiedDate: new Date().toISOString().split('T')[0],
-            titleDeedNumber: sig,
-            inspectionDate: new Date().toISOString().split('T')[0],
-            registryStatus: isForSale
-                ? `Ownership & Roadworthy Verified · ${sanitizeText(payload.email_address, 80)}`
-                : `Fleet License Verified · ${sanitizeText(payload.email_address, 80)}`,
-            surveyVerified: true,
-        },
     };
 
     return upsertPublishedProperty(newProperty);
@@ -538,8 +531,10 @@ export const publishWellnessService = async (
     },
     currentUser: User
 ): Promise<Property> => {
+    if (!currentUser?.id) {
+        throw new Error('Authentication required to publish a wellness listing.');
+    }
     const id = `well_${Date.now().toString(36)}`;
-    const sig = generateListingSignature(id, currentUser.username, payload.session_price || 650);
 
     const cleanGallery = (payload.images && payload.images.length > 0
         ? payload.images.map((u) => sanitizeSafeUrl(u, '')).filter(Boolean)
@@ -549,11 +544,11 @@ export const publishWellnessService = async (
 
     try {
         await supabase.from('wellness_services').insert([{
-            owner_id: currentUser.id || null,
+            owner_id: currentUser.id,
             user_id: currentUser.username || currentUser.id,
             ...payload,
             images: resolvedImages,
-            status: 'active',
+            status: 'pending',
         }]);
     } catch {
         // Proceed with unified synced store
@@ -592,23 +587,16 @@ export const publishWellnessService = async (
         agent: {
             name: sanitizeText(payload.contact_person || payload.business_name || currentUser.username, 80),
             phone: sanitizeText(payload.mobile_number || payload.whatsapp_number || '+27 21 000 0000', 30),
-            verified: true,
+            verified: Boolean(currentUser.isVerified),
             rating: 4.9,
             reviewCount: 1,
         },
         featured: false,
-        verified: true,
+        verified: false,
         views: 1,
-        status: PropertyStatus.ACTIVE,
+        status: PropertyStatus.PENDING,
         dateListed: Date.now(),
         saves: 0,
-        verificationDetails: {
-            verifiedDate: new Date().toISOString().split('T')[0],
-            titleDeedNumber: sig,
-            inspectionDate: new Date().toISOString().split('T')[0],
-            registryStatus: `Accredited Wellness Provider · ${sanitizeText(payload.website || payload.email_address, 90)}`,
-            surveyVerified: true,
-        },
     };
 
     return upsertPublishedProperty(newProperty);
@@ -629,8 +617,10 @@ export const publishAccommodationService = async (
     },
     currentUser: User
 ): Promise<Property> => {
+    if (!currentUser?.id) {
+        throw new Error('Authentication required to publish an accommodation listing.');
+    }
     const id = `stay_${Date.now().toString(36)}`;
-    const sig = generateListingSignature(id, currentUser.username, payload.nightly_rate);
     const isLongTermApartment = payload.accommodation_type === 'apartment';
     const propType = payload.accommodation_type === 'hotel' ? PropertyType.HOTEL : PropertyType.SHORT_TERM_RENTAL;
     const imgUrl = sanitizeSafeUrl(payload.image_url, '/images/photo-1600596542815-ffad4c1539a9.avif');
@@ -640,7 +630,7 @@ export const publishAccommodationService = async (
             owner_id: currentUser.id,
             ...payload,
             images: [imgUrl],
-            status: 'active',
+            status: 'pending',
         });
     } catch {
         // Proceed with unified store
@@ -649,8 +639,7 @@ export const publishAccommodationService = async (
     const cleanCity = sanitizeText(payload.city, 80);
     const cleanCountry = sanitizeText(payload.country, 80);
     const rawSuburb = sanitizeText(payload.address || '', 80);
-    const stayProfile: StayPropertyProfile = {
-        ...FLAGSHIP_AFRICAN_GRAND_HOTEL,
+    const stayProfile: StayPropertyProfile = createDefaultStayProfileTemplate({
         id,
         name: sanitizeText(payload.business_name, 120),
         subtitle: sanitizeText(payload.accommodation_type, 50),
@@ -676,14 +665,18 @@ export const publishAccommodationService = async (
                 specs: `Up to ${payload.max_guests || 2} Guests · Verified Stay`,
                 aiTags: ['Verified', 'Direct Publish'],
             },
-            ...FLAGSHIP_AFRICAN_GRAND_HOTEL.heroImages.slice(1),
         ],
         specs: {
-            ...FLAGSHIP_AFRICAN_GRAND_HOTEL.specs,
             rooms: Math.max(1, payload.max_guests || 4),
+            floors: 1,
+            opened: new Date().getFullYear(),
+            lastRenovated: new Date().getFullYear(),
+            languages: 'English',
+            checkIn: '14:00',
+            checkOut: '11:00',
         },
         investmentEligible: false,
-    };
+    });
 
     const existingStays = readLocalJson<StayPropertyProfile[]>(PUBLISHED_STAYS_KEY, []);
     writeLocalJson(PUBLISHED_STAYS_KEY, [stayProfile, ...existingStays.filter((s) => s.id !== stayProfile.id)]);
@@ -713,23 +706,16 @@ export const publishAccommodationService = async (
         agent: {
             name: sanitizeText(currentUser.fullName || currentUser.username, 80),
             phone: sanitizeText(currentUser.phone || '+27 21 555 0100', 30),
-            verified: true,
+            verified: Boolean(currentUser.isVerified),
             rating: 4.9,
             reviewCount: 1,
         },
         featured: false,
-        verified: true,
+        verified: false,
         views: 1,
-        status: PropertyStatus.ACTIVE,
+        status: PropertyStatus.PENDING,
         dateListed: Date.now(),
         saves: 0,
-        verificationDetails: {
-            verifiedDate: new Date().toISOString().split('T')[0],
-            titleDeedNumber: sig,
-            inspectionDate: new Date().toISOString().split('T')[0],
-            registryStatus: 'Hospitality & Identity Verified',
-            surveyVerified: true,
-        },
     };
 
     return upsertPublishedProperty(propRecord);
@@ -751,7 +737,15 @@ export const publishHotelListing = async (
 export const saveProperties = async (properties: Property[]): Promise<void> => {
     try {
         const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
-        const authUserId = authData?.user?.id || null;
+        const authUserId = authData?.user?.id;
+        if (!authUserId) {
+            throw new Error('Authentication required to save property listings.');
+        }
+
+        const ownerDisplayName = sanitizeText(
+            String(authData.user?.user_metadata?.full_name || authData.user?.email || 'AfriEstate Partner'),
+            80
+        );
 
         const dbProperties = properties.map(p => ({
             id: p.id,
@@ -769,15 +763,22 @@ export const saveProperties = async (properties: Property[]): Promise<void> => {
             images: p.images || [],
             virtual_tour_url: p.virtualTourUrl || null,
             vr_tour_url: p.vrTourUrl || null,
-            agent_name: p.agent?.name || 'afriestate',
-            agent: p.agent || {},
-            featured: p.featured || false,
-            verified: p.verified || false,
-            smart_contract_ready: p.smartContractReady || false,
-            views: p.views || 0,
-            status: p.status,
-            date_listed: p.dateListed,
-            saves: Math.max(0, p.saves || 0),
+            agent_name: String(authData.user?.email || ownerDisplayName),
+            // Never accept client-forged agent verification badges, featured flags, or registry stamps
+            agent: {
+                name: ownerDisplayName,
+                phone: sanitizeText(p.agent?.phone || '', 30),
+                verified: false,
+                rating: 0,
+                reviewCount: 0,
+            },
+            featured: false,
+            verified: false,
+            smart_contract_ready: false,
+            views: 0,
+            status: p.status === PropertyStatus.DRAFT ? PropertyStatus.DRAFT : PropertyStatus.PENDING,
+            date_listed: p.dateListed || Date.now(),
+            saves: 0,
             purchase_price: p.purchasePrice || null,
             price_history: p.priceHistory || [],
             occupancy_rate: p.occupancyRate || null,
@@ -805,7 +806,6 @@ export const saveProperties = async (properties: Property[]): Promise<void> => {
             risk_level: p.riskLevel || null,
             local_currency: p.localCurrency || null,
             foreign_buyer_eligible: p.foreignBuyerEligible ?? null,
-            verification_details: p.verificationDetails || null,
         }));
 
         const { error } = await supabase.from('properties').upsert(dbProperties);
@@ -817,15 +817,12 @@ export const saveProperties = async (properties: Property[]): Promise<void> => {
 
 export const incrementPropertyView = async (propertyId: string): Promise<void> => {
     try {
-        const { error } = await supabase.rpc('increment_views', { prop_id: propertyId });
-        if (error) {
-             const { data } = await supabase.from('properties').select('views').eq('id', propertyId).single();
-             if (data) {
-                 await supabase.from('properties').update({ views: (data.views || 0) + 1 }).eq('id', propertyId);
-             }
-        }
+        await fetchJsonStrict(`/api/properties/${encodeURIComponent(propertyId)}/view`, {
+            method: 'POST',
+            timeoutMs: 5000,
+        });
     } catch {
-        // Ignore
+        // Non-fatal view analytics failure
     }
 };
 
@@ -1408,20 +1405,34 @@ export const getUserDocuments = async (username: string): Promise<UserDocument[]
     try {
         const { data, error } = await supabase.from('user_documents').select('*').eq('username', username);
         if (error) throw error;
-        const remoteDocs: UserDocument[] = (data || []).map((d: any) => {
-            const extra = cryptoMap[String(d.id)] || {};
-            return {
-                ...d,
-                ...extra,
-                id: String(d.id),
-                uploadDate: Number(d.upload_date) || Date.now(),
-            };
-        });
+        const rows = Array.isArray(data) ? data : [];
+        const remoteDocs: UserDocument[] = await Promise.all(
+            rows.map(async (d: any) => {
+                const extra = cryptoMap[String(d.id)] || {};
+                let resolvedUrl = typeof d.url === 'string' ? d.url : '';
+                if (resolvedUrl && !resolvedUrl.startsWith('http') && resolvedUrl !== '#') {
+                    const { data: signed } = await supabase.storage
+                        .from('user-documents')
+                        .createSignedUrl(resolvedUrl, 3600)
+                        .catch(() => ({ data: null }));
+                    if (signed?.signedUrl) {
+                        resolvedUrl = signed.signedUrl;
+                    }
+                }
+                return {
+                    ...d,
+                    ...extra,
+                    url: resolvedUrl,
+                    id: String(d.id),
+                    uploadDate: Number(d.upload_date) || Date.now(),
+                };
+            })
+        );
         if (remoteDocs.length > 0) {
             return remoteDocs;
         }
     } catch {
-        // Fallback to local vault records when Supabase table is offline/unauthenticated
+        // Fallback to local metadata cache if offline
     }
 
     return Object.values(cryptoMap)
@@ -1431,19 +1442,21 @@ export const getUserDocuments = async (username: string): Promise<UserDocument[]
 
 export const addUserDocument = async (username: string, file: File): Promise<UserDocument> => {
     const safeName = sanitizeText(file.name, 100).replace(/[^a-zA-Z0-9._-]/g, '_') || 'document';
-    let docUrl = '#';
     const sha256Hash = await computeFileSha256(file).catch(() => undefined);
 
-    try {
-        const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
-        const folder = authData?.user?.id || username.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const path = `${folder}/${Date.now()}_${safeName}`;
-        const { error: uploadErr } = await supabase.storage.from('user-documents').upload(path, file, { upsert: true });
-        if (!uploadErr) {
-            docUrl = path;
-        }
-    } catch {
-        // Fallback if storage bucket unavailable offline
+    const { data: authData, error: authErr } = await supabase.auth.getUser();
+    const authUserId = authData?.user?.id;
+    if (authErr || !authUserId) {
+        throw new Error('Please sign in before uploading documents to your private vault.');
+    }
+
+    const storagePath = `${authUserId}/${Date.now()}_${safeName}`;
+    const { error: uploadErr } = await supabase.storage
+        .from('user-documents')
+        .upload(storagePath, file, { upsert: true });
+
+    if (uploadErr) {
+        throw new Error(uploadErr.message || 'Failed to upload document to private storage.');
     }
 
     const docType: UserDocument['type'] = file.type.includes('pdf') || file.name.toLowerCase().endsWith('.pdf')
@@ -1453,37 +1466,34 @@ export const addUserDocument = async (username: string, file: File): Promise<Use
         : 'doc';
 
     const newDoc = {
+        user_id: authUserId,
         name: sanitizeText(file.name, 140),
         type: docType,
         upload_date: Date.now(),
-        url: docUrl,
+        url: storagePath,
         username,
     };
 
-    let createdDoc: UserDocument;
-    try {
-        const { data, error } = await supabase.from('user_documents').insert(newDoc).select().single();
-        if (error) throw error;
-        createdDoc = {
-            ...data,
-            id: String(data.id),
-            type: docType,
-            uploadDate: Number(data.upload_date) || newDoc.upload_date,
-            sha256Hash,
-            fileSize: file.size,
-        };
-    } catch (error) {
-        handleError(error, 'adding document');
-        createdDoc = {
-            id: `doc_${Date.now()}`,
-            name: newDoc.name,
-            type: docType,
-            uploadDate: newDoc.upload_date,
-            url: docUrl,
-            sha256Hash,
-            fileSize: file.size,
-        };
+    const { data, error } = await supabase.from('user_documents').insert(newDoc).select().single();
+    if (error || !data) {
+        await supabase.storage.from('user-documents').remove([storagePath]).catch(() => undefined);
+        throw new Error(error?.message || 'Unable to save document metadata.');
     }
+
+    const { data: signed } = await supabase.storage
+        .from('user-documents')
+        .createSignedUrl(storagePath, 3600)
+        .catch(() => ({ data: null }));
+
+    const createdDoc: UserDocument = {
+        ...data,
+        url: signed?.signedUrl || storagePath,
+        id: String(data.id),
+        type: docType,
+        uploadDate: Number(data.upload_date) || newDoc.upload_date,
+        sha256Hash,
+        fileSize: file.size,
+    };
 
     const map = readDocCryptoMap(username);
     map[createdDoc.id] = createdDoc;
@@ -1577,51 +1587,65 @@ export interface StayBookingRecord extends StayBookingInput {
 
 export const createStayBooking = async (input: StayBookingInput): Promise<StayBookingRecord> => {
     const bookingRef = input.bookingRef || generateSecureBookingRef('AFR-STAY');
-    const localRecord: StayBookingRecord = {
+    let serverRecord: StayBookingRecord = {
         ...input,
         id: `bk_${Date.now().toString(36)}`,
         bookingRef,
         guestName: sanitizeText(input.guestName, 120),
         guestEmail: sanitizeText(input.guestEmail, 140),
-        status: 'Confirmed',
+        status: 'Pending',
         createdAt: Date.now(),
     };
 
-    const existing = readLocalJson<StayBookingRecord[]>(STAY_BOOKINGS_KEY, []);
-    writeLocalJson(STAY_BOOKINGS_KEY, [localRecord, ...existing]);
-
     try {
-        const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
-        await supabase.from('stay_bookings').insert({
-            booking_ref: bookingRef,
-            property_id: input.propertyId,
-            property_name: sanitizeText(input.propertyName, 140),
-            room_id: input.roomId,
-            room_name: sanitizeText(input.roomName, 140),
-            rate_plan_name: sanitizeText(input.ratePlanName, 100),
-            term_mode: input.termMode,
-            check_in: input.checkIn,
-            check_out: input.checkOut,
-            guests_label: sanitizeText(input.guestsLabel, 80),
-            nights: input.nights,
-            months: input.months,
-            guest_user_id: authData?.user?.id || null,
-            guest_name: localRecord.guestName,
-            guest_email: localRecord.guestEmail,
-            pay_option: input.payOption,
-            base_subtotal_zar: input.baseSubtotal,
-            taxes_zar: input.taxes,
-            service_fee_zar: input.serviceFee,
-            grand_total_zar: input.grandTotal,
-            pay_today_zar: input.payToday,
-            pay_at_property_zar: input.payAtProperty,
-            status: 'Confirmed',
-        });
-    } catch {
-        // Offline-resilient local store remains synchronized
+        const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+        if (sessionData?.session?.access_token) {
+            const response = await fetchJsonStrict<{
+                ok: boolean;
+                booking: {
+                    bookingRef: string;
+                    status: 'Confirmed' | 'Pending';
+                    nights: number;
+                    months: number;
+                    baseSubtotal: number;
+                    taxes: number;
+                    serviceFee: number;
+                    grandTotal: number;
+                    payToday: number;
+                    payAtProperty: number;
+                };
+            }>('/api/bookings/stays', {
+                method: 'POST',
+                body: JSON.stringify({
+                    ...input,
+                    bookingRef,
+                }),
+            });
+
+            if (response?.booking) {
+                serverRecord = {
+                    ...serverRecord,
+                    bookingRef: response.booking.bookingRef,
+                    status: response.booking.status,
+                    nights: response.booking.nights,
+                    months: response.booking.months,
+                    baseSubtotal: response.booking.baseSubtotal,
+                    taxes: response.booking.taxes,
+                    serviceFee: response.booking.serviceFee,
+                    grandTotal: response.booking.grandTotal,
+                    payToday: response.booking.payToday,
+                    payAtProperty: response.booking.payAtProperty,
+                };
+            }
+        }
+    } catch (err) {
+        handleError(err, 'recording stay booking on server');
     }
 
-    return localRecord;
+    const existing = readLocalJson<StayBookingRecord[]>(STAY_BOOKINGS_KEY, []);
+    writeLocalJson(STAY_BOOKINGS_KEY, [serverRecord, ...existing]);
+
+    return serverRecord;
 };
 
 export const getStayBookingsForUser = async (email?: string): Promise<StayBookingRecord[]> => {
@@ -1790,6 +1814,17 @@ export interface AdminRemoteKycRow {
     updatedAt?: string;
 }
 
+export interface AdminRemotePaymentSettlement {
+    id: string;
+    reference: string;
+    category: string;
+    amountZar: number;
+    currency: string;
+    status: string;
+    provider: string;
+    createdAt: string;
+}
+
 export interface AdminRemoteLedgerBundle {
     stayBookings: StayBookingRecord[];
     moderationReports: Array<{
@@ -1810,12 +1845,16 @@ export interface AdminRemoteLedgerBundle {
         status: string;
         createdAt: string;
     }>;
+    paymentSettlements: AdminRemotePaymentSettlement[];
 }
 
 export const fetchAdminProfilesAndKyc = async (): Promise<{
     profiles: AdminRemoteProfileRow[];
     kycCases: AdminRemoteKycRow[];
 }> => {
+    if (!isSupabaseConfigured) {
+        return { profiles: [], kycCases: [] };
+    }
     try {
         const [{ data: profData }, { data: kycData }] = await Promise.all([
             supabase
@@ -1872,11 +1911,19 @@ export const fetchAdminProfilesAndKyc = async (): Promise<{
 
 export const fetchAdminLiveLedgerData = async (): Promise<AdminRemoteLedgerBundle> => {
     const localBookings = readLocalJson<StayBookingRecord[]>(STAY_BOOKINGS_KEY, []);
+    if (!isSupabaseConfigured) {
+        return { stayBookings: localBookings, moderationReports: [], escrowRows: [], paymentSettlements: [] };
+    }
     try {
-        const [{ data: bookingsData }, { data: reportsData }, { data: escrowData }] = await Promise.all([
+        const [{ data: bookingsData }, { data: reportsData }, { data: escrowData }, { data: settlementsData }] = await Promise.all([
             supabase.from('stay_bookings').select('*').order('created_at', { ascending: false }).limit(100),
             supabase.from('moderation_reports').select('*').order('created_at', { ascending: false }).limit(100),
             supabase.from('escrow_transactions').select('*').order('created_at', { ascending: false }).limit(100),
+            supabase
+                .from('payment_settlements')
+                .select('id, settlement_id, transaction_ref, booking_category, amount, currency, status, payment_method, metadata, created_at')
+                .order('created_at', { ascending: false })
+                .limit(200),
         ]);
 
         const stayBookings: StayBookingRecord[] = Array.isArray(bookingsData) && bookingsData.length > 0
@@ -1903,7 +1950,7 @@ export const fetchAdminLiveLedgerData = async (): Promise<AdminRemoteLedgerBundl
                   grandTotal: Number(row.grand_total_zar) || 0,
                   payToday: Number(row.pay_today_zar) || 0,
                   payAtProperty: Number(row.pay_at_property_zar) || 0,
-                  status: row.status || 'Confirmed',
+                  status: row.status || 'Pending',
                   createdAt: row.created_at ? new Date(row.created_at).getTime() : Date.now(),
               }))
             : localBookings;
@@ -1932,9 +1979,22 @@ export const fetchAdminLiveLedgerData = async (): Promise<AdminRemoteLedgerBundl
               }))
             : [];
 
-        return { stayBookings, moderationReports, escrowRows };
+        const paymentSettlements: AdminRemotePaymentSettlement[] = Array.isArray(settlementsData)
+            ? settlementsData.map((p: any) => ({
+                  id: String(p.id),
+                  reference: String(p.transaction_ref || p.settlement_id || p.id),
+                  category: p.booking_category || 'short-stay',
+                  amountZar: Number(p.amount) || 0,
+                  currency: p.currency || 'ZAR',
+                  status: p.status || 'Pending',
+                  provider: String(p.metadata?.provider || p.payment_method || 'Gateway'),
+                  createdAt: p.created_at || new Date().toISOString(),
+              }))
+            : [];
+
+        return { stayBookings, moderationReports, escrowRows, paymentSettlements };
     } catch {
-        return { stayBookings: localBookings, moderationReports: [], escrowRows: [] };
+        return { stayBookings: localBookings, moderationReports: [], escrowRows: [], paymentSettlements: [] };
     }
 };
 
@@ -1947,6 +2007,7 @@ export const syncAdminUserGovernanceRpc = async (params: {
     canPublish?: boolean;
     adminNote?: string;
 }): Promise<boolean> => {
+    if (!isSupabaseConfigured) return false;
     try {
         const { data: sessionData } = await supabase.auth.getSession();
         if (!sessionData?.session?.user) return false;
@@ -1971,6 +2032,7 @@ export const syncAdminPropertyReviewRpc = async (params: {
     verified?: boolean;
     featured?: boolean;
 }): Promise<boolean> => {
+    if (!isSupabaseConfigured) return false;
     try {
         const { data: sessionData } = await supabase.auth.getSession();
         if (!sessionData?.session?.user) return false;

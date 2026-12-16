@@ -22,6 +22,7 @@ import { MoonIcon, SunIcon } from '../icons/AgentDashboardIcons';
 import {
   ArrowLeftIcon,
   ArrowRightOnRectangleIcon,
+  BuildingOffice2Icon,
   ExclamationTriangleIcon,
   LockClosedIcon,
   ShieldCheckIcon,
@@ -89,6 +90,7 @@ interface DashboardPortalPageProps {
   onNavigatePlatformPage?: (target: 'book-flights' | 'book-a-stay' | 'long-term-stays' | 'rent-a-car' | 'find-wellness') => void;
   canOpenSuperAdmin?: boolean;
   onOpenSuperAdmin?: () => void;
+  onOpenHotelCommandCenter?: () => void;
 }
 
 const roleMeta: Record<string, { title: string; badge: string }> = {
@@ -114,6 +116,7 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
     onOpenAuth,
     canOpenSuperAdmin = false,
     onOpenSuperAdmin,
+    onOpenHotelCommandCenter,
   } = props;
   const { settings, roleControls, userOverrides } = useAdminState();
 
@@ -325,6 +328,17 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
             >
               {theme === 'dark' ? <SunIcon className="w-4 h-4" /> : <MoonIcon className="w-4 h-4" />}
             </button>
+
+            {onOpenHotelCommandCenter && (effectiveRoleKey === 'hotel_manager' || isSuperAdminAccount) && (
+              <button
+                type="button"
+                onClick={onOpenHotelCommandCenter}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-[#0B1628] hover:bg-[#1E293B] text-[#C9A35D] border border-[#C9A35D]/40 transition-colors whitespace-nowrap"
+              >
+                <BuildingOffice2Icon className="w-4 h-4" />
+                <span>Hotel Command Centre</span>
+              </button>
+            )}
 
             {isSuperAdminAccount && onOpenSuperAdmin && (
               <button

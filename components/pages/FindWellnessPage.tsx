@@ -53,50 +53,6 @@ const retreatTypes = [
   'Restorative Healing',
   'Longevity & Detox',
   'Executive Reset',
-  'Mindfulness Sanctuaries',
-];
-
-const fallbackProviders = [
-  {
-    name: 'Serenity Botanical Sanctuary',
-    location: 'Cape Town',
-    rating: 4.9,
-    category: 'Mental Wellness · Holistic Therapy',
-    image: '/images/safari_lodge_retreat.jpg',
-    notes: 'Architectural ocean-view wellness studio offering integrative clinical psychology and restorative sound therapy.',
-    phone: '+27 21 555 1234',
-    website: 'serenitysanctuary.co.za',
-  },
-  {
-    name: 'Vital Longevity Clinic',
-    location: 'Johannesburg',
-    rating: 4.8,
-    category: 'Medical Wellness · Preventive Care',
-    image: '/images/ciGI9jt_sGVPxiolPnhsy4lAgRDH_3j8eZMJxZIm97d_f65lcSHw26Eo1j98ieeBwr8GwTqFdYVrQxmycHYskbBo00ycrJusnkMalqSQ6xAVOdjkMa2TbZEkfwgILcYox9fLkhguJe46qif3N1OguJwZXehGdCmtWgd4E974iGSybhRE-PvS7RwPu3YvkhSr.jpg',
-    notes: 'Diagnostics-led preventive health center specializing in stress recovery, sleep medicine, and metabolic care.',
-    phone: '+27 11 444 8888',
-    website: 'vitallongevity.co.za',
-  },
-  {
-    name: 'Wilderness Lodge & Spa',
-    location: 'Garden Route',
-    rating: 5.0,
-    category: 'Wellness Retreats · Thermal Hydrotherapy',
-    image: '/images/383842941.jpg',
-    notes: 'Private teak pavilion retreat with mineral pools, guided yoga sessions, and farm-to-table botanical menus.',
-    phone: '+27 44 333 9999',
-    website: 'wildernessretreat.co.za',
-  },
-  {
-    name: 'Balance Corporate Health',
-    location: 'Pretoria',
-    rating: 4.7,
-    category: 'Corporate Wellness · Nutrition',
-    image: '/images/getlstd-property-photo.jpg',
-    notes: 'Structured resilience workshops and preventative executive health screenings for distributed African teams.',
-    phone: '+27 12 222 7777',
-    website: 'balancecorporate.co.za',
-  },
 ];
 
 interface FindWellnessPageProps {
@@ -137,7 +93,7 @@ const FindWellnessPage: React.FC<FindWellnessPageProps> = ({ properties = [], on
   }, [currentUser, modalMode]);
 
   const allCompanies = useMemo(() => {
-    const publishedProviders = properties.map((p, idx) => {
+    const publishedProviders = properties.map((p) => {
       const sig =
         p.verificationDetails?.titleDeedNumber ||
         generateListingSignature(p.id, p.agent?.name || 'afriestate', p.price);
@@ -147,7 +103,7 @@ const FindWellnessPage: React.FC<FindWellnessPageProps> = ({ properties = [], on
         location: `${sanitizeText(p.address?.city || 'Cape Town', 60)}${p.country ? `, ${sanitizeText(p.country, 50)}` : ''}`,
         rating: p.agent?.rating || 4.9,
         category: (p.amenities || []).map((a) => sanitizeText(a, 50)).join(' · ') || 'Wellness Sanctuary',
-        image: sanitizeSafeUrl(p.images?.[0], fallbackProviders[idx % fallbackProviders.length].image),
+        image: sanitizeSafeUrl(p.images?.[0], '/images/getlstd-property-photo.jpg'),
         notes: sanitizeText(p.description || p.neighborhoodInfo || 'Vetted residential wellness partner.', 320),
         phone: sanitizeText(p.agent?.phone || '+27 21 555 0100', 30),
         website: 'afriestate.africa/wellness',
@@ -163,7 +119,7 @@ const FindWellnessPage: React.FC<FindWellnessPageProps> = ({ properties = [], on
       location: String(item.location || 'South Africa'),
       rating: Number(item.rating || 4.8),
       category: String(item.category || 'Holistic Care'),
-      image: String(item.image || fallbackProviders[idx % fallbackProviders.length].image),
+      image: String(item.image || '/images/getlstd-property-photo.jpg'),
       notes: String(item.notes || item.description || 'Verified AfriEstate wellness practitioner and retreat sanctuary.'),
       phone: String(item.phone || 'N/A'),
       website: String(item.website || 'N/A'),
@@ -172,15 +128,7 @@ const FindWellnessPage: React.FC<FindWellnessPageProps> = ({ properties = [], on
       isUserPublished: false,
     }));
 
-    const baseList = dirItems.length > 0 ? dirItems : fallbackProviders.map((f, idx) => ({
-      ...f,
-      id: `well_fb_${idx}`,
-      price: undefined as number | undefined,
-      verificationHash: generateListingSignature(`well_fb_${idx}`, f.name, 650),
-      isUserPublished: false,
-    }));
-
-    return [...publishedProviders, ...baseList];
+    return [...publishedProviders, ...dirItems];
   }, [properties]);
 
   const filteredCompanies = useMemo(() => {
@@ -237,11 +185,11 @@ const FindWellnessPage: React.FC<FindWellnessPageProps> = ({ properties = [], on
       category: 'wellness',
       reference: bookingRef,
       title: selectedCompany.name,
-      subtitle: `${modalMode === 'book' ? 'Verified Appointment' : 'Sanctuary Enquiry'} · ${selectedCompany.category}`,
+      subtitle: `${modalMode === 'book' ? 'Appointment Request' : 'Sanctuary Enquiry'} · ${selectedCompany.category}`,
       city: selectedCompany.location || 'South Africa',
       startDate: preferredDate || new Date().toISOString().split('T')[0],
       amountZar: typeof selectedCompany.price === 'number' ? selectedCompany.price : 650,
-      status: modalMode === 'book' ? 'Confirmed' : 'Pending',
+      status: 'Pending',
       customerName: `${cleanFirst} ${cleanLast}`.trim(),
       customerEmail: cleanEmail.toLowerCase(),
       targetPage: 'find-wellness',
@@ -258,7 +206,7 @@ const FindWellnessPage: React.FC<FindWellnessPageProps> = ({ properties = [], on
         username,
         date: preferredDate || new Date().toISOString().split('T')[0],
         time: '12:00',
-        status: modalMode === 'book' ? 'Confirmed' : 'Pending',
+        status: 'Pending',
         timestamp: Date.now(),
       });
     } catch {

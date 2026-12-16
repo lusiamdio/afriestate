@@ -5,7 +5,6 @@ import {
   INVESTOR_FORUM_POSTS,
   CO_INVESTMENT_DEALS,
   PROFESSIONAL_CONTACTS,
-  ALL_PROPERTIES,
 } from '../../../constants';
 import { CommunityIcon, BriefcaseIcon, HandshakeIcon } from '../../icons/InvestorDashboardIcons';
 import { StarIcon } from '../../icons/ActionIcons';
@@ -18,6 +17,7 @@ import { useCurrency } from '../../../contexts/CurrencyContext';
 
 interface InvestorCommunityProps {
   user: User;
+  allProperties?: Property[];
 }
 
 type CommunityTab = 'forum' | 'co-invest' | 'advisors';
@@ -26,7 +26,7 @@ interface DealWithProperty extends CoInvestmentDeal {
   property: Property;
 }
 
-export const InvestorCommunity: React.FC<InvestorCommunityProps> = ({ user }) => {
+export const InvestorCommunity: React.FC<InvestorCommunityProps> = ({ user, allProperties = [] }) => {
   const [activeTab, setActiveTab] = useState<CommunityTab>('forum');
   const [posts, setPosts] = useState<ForumPost[]>(INVESTOR_FORUM_POSTS);
   const [isPostModalOpen, setIsPostModalOpen] = useState(false);
@@ -53,7 +53,7 @@ export const InvestorCommunity: React.FC<InvestorCommunityProps> = ({ user }) =>
   };
 
   const handleViewDeal = (deal: CoInvestmentDeal) => {
-    const property = ALL_PROPERTIES.find((p) => p.id === deal.propertyId);
+    const property = allProperties.find((p) => p.id === deal.propertyId);
     if (property) {
       setSelectedDeal({ ...deal, property });
       setIsDealModalOpen(true);
@@ -116,7 +116,9 @@ export const InvestorCommunity: React.FC<InvestorCommunityProps> = ({ user }) =>
       {activeTab === 'forum' && (
         <InvestorForums posts={posts} onNewPost={() => setIsPostModalOpen(true)} onPostClick={setSelectedPost} />
       )}
-      {activeTab === 'co-invest' && <CoInvestmentOpportunities onViewDeal={handleViewDeal} />}
+      {activeTab === 'co-invest' && (
+        <CoInvestmentOpportunities onViewDeal={handleViewDeal} allProperties={allProperties} />
+      )}
       {activeTab === 'advisors' && <AdvisorsConnect onBook={handleBookConsultation} />}
 
       <NewPostModal isOpen={isPostModalOpen} onClose={() => setIsPostModalOpen(false)} onAddPost={handleAddPost} />
@@ -232,16 +234,32 @@ const InvestorForums: React.FC<{
   );
 };
 
-const CoInvestmentOpportunities: React.FC<{ onViewDeal: (deal: CoInvestmentDeal) => void }> = ({ onViewDeal }) => {
+const CoInvestmentOpportunities: React.FC<{
+  onViewDeal: (deal: CoInvestmentDeal) => void;
+  allProperties: Property[];
+}> = ({ onViewDeal, allProperties }) => {
   const { formatCurrency } = useCurrency();
   const dealsWithProperties = useMemo(
     () =>
       CO_INVESTMENT_DEALS.map((deal) => ({
         ...deal,
-        property: ALL_PROPERTIES.find((p) => p.id === deal.propertyId),
+        property: allProperties.find((p) => p.id === deal.propertyId),
       })).filter((d): d is { property: Property } & CoInvestmentDeal => Boolean(d.property)),
-    []
+    [allProperties]
   );
+
+  if (dealsWithProperties.length === 0) {
+    return (
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-10 text-center">
+        <p className="text-sm font-semibold text-slate-900 dark:text-white">
+          No open syndicate co-investment deals right now
+        </p>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+          Published syndicate opportunities will appear here once opened by verified sponsors.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">

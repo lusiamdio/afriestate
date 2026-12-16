@@ -1,3 +1,5 @@
+import { isSupabaseConfigured, supabase } from './supabase';
+
 export interface FetchJsonOptions extends RequestInit {
   timeoutMs?: number;
   retries?: number;
@@ -5,6 +7,7 @@ export interface FetchJsonOptions extends RequestInit {
 
 /**
  * Fetches JSON strictly, checking HTTP status and Content-Type before calling .json().
+ * Automatically injects the authenticated Bearer token for internal /api/* requests.
  * Throws descriptive errors including HTTP status code and request URL if HTML or non-JSON is returned.
  */
 export async function fetchJsonStrict<T = any>(
@@ -12,6 +15,23 @@ export async function fetchJsonStrict<T = any>(
   options: FetchJsonOptions = {}
 ): Promise<T> {
   const { timeoutMs = 25000, retries = 0, ...fetchInit } = options;
+
+  let mergedHeaders: HeadersInit | undefined = fetchInit.headers;
+  if (url.startsWith('/api/') && isSupabaseConfigured) {
+    const hdrs = new Headers(fetchInit.headers || {});
+    if (!hdrs.has('Authorization')) {
+      try {
+        const { data } = await supabase.auth.getSession();
+        const token = data?.session?.access_token;
+        if (token) {
+          hdrs.set('Authorization', `Bearer ${token}`);
+        }
+      } catch {
+        // Proceed without token; server enforces auth if route requires it
+      }
+    }
+    mergedHeaders = hdrs;
+  }
 
   let lastError: Error | null = null;
 
@@ -36,6 +56,7 @@ export async function fetchJsonStrict<T = any>(
     try {
       const response = await fetch(url, {
         ...fetchInit,
+        headers: mergedHeaders,
         signal: controller.signal,
       });
 

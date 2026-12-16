@@ -205,7 +205,7 @@ const InvestorDashboard: React.FC<InvestorDashboardProps> = (props) => {
       case 'tools':
         return <InvestorFinancialTools currency={props.currency} />;
       case 'marketplace':
-        return <InvestorGlobalMarketplace onOpenDetailModal={props.onOpenDetailModal} />;
+        return <InvestorGlobalMarketplace onOpenDetailModal={props.onOpenDetailModal} allProperties={props.allProperties} />;
       case 'messages':
         return <InvestorMessages {...props} />;
       case 'community':

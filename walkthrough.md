@@ -1,67 +1,58 @@
-# Platform Security & Diagnostic Walkthrough
+# Platform Security & Remediation Walkthrough
 
 # Security Summary
 
-## Reviewed Files
+## Reviewed Areas
 
-- `server.ts` — Express server middleware, security headers, Supabase Bearer token authentication guard, rate limiting, Visa Direct & Banking routes, OAG Aviation Intelligence routes, Gemini AI proxy routes, WebSocket bridge, and payment settlement API.
-- `lib/banking.ts` & `lib/oagFlights.ts` — Client API wrappers attaching authenticated Supabase Bearer tokens on protected Visa Direct, banking validation, and OAG alert profile calls.
-- `contexts/PlatformStateContext.tsx` & `App.tsx` — Cross-page journey/booking state provider, cross-tab `storage` synchronization, and Supabase realtime database subscriptions.
-- `components/flights/FlightSearchWidget.tsx` — Responsive airport, date-picker, and traveller selection popovers.
-- `components/payments/PaymentSettlementPanel.tsx` & `components/flights/FlightBookingFlow.tsx` — Tokenized card settlement flows for short stays, car hire, and flights.
-- `lib/data.ts` & `lib/security.ts` — Supabase queries, client input sanitization, CSPRNG booking reference generation, and CSV formula escaping.
-- `package.json` — Production and development dependency manifest.
+- `server.ts` & `lib/serverSecurityCore.ts` — Express API server, proxy-trust and rate-limiting controls, server-verified payment gateway settlement, authoritative stay/platform booking calculation, supplier API authorization, OpenRouter model allowlisting, tokenized card validation, deduplicated property view tracking, and WebSocket `/api/live` authentication and connection limits.
+- `supabase/migrations/001_afriestate_consolidated_backend.sql` — Single canonical database migration replacing nine fragmented root SQL scripts, adding row-level security, account-standing checks (`status`, `is_wallet_frozen`, `can_publish`), trigger-protected listing and booking columns, private storage bucket policies (`kyc-documents`, `user-documents`), role-guarded governance tables, and `service_role`-only financial and view-counter writes.
+- `lib/supabase.ts`, `lib/data.ts`, `lib/kyc.ts`, `lib/banking.ts`, `lib/carV1.ts`, `lib/ai.ts`, `lib/http.ts` — Environment-only Supabase configuration without hardcoded credentials, authenticated server-route writes for bookings and financial actions, explicit failure surfacing on uploads and RPCs, and strict error handling.
+- `contexts/PlatformStateContext.tsx`, `contexts/AdminStateContext.tsx`, `components/dashboards/SuperAdminDashboard.tsx`, `components/PropertyFormModal.tsx`, `components/KycVerificationPanel.tsx`, `components/pages/AuthPage.tsx`, `components/payments/PaymentSettlementPanel.tsx`, `components/flights/FlightBookingFlow.tsx`, `components/stay/StayModals.tsx` — Removal of forged client receipts, self-issued verification/featured flags, browser-controlled governance overrides, and unverified KYC approvals.
+- `App.tsx`, `components/VRTourModal.tsx`, `vite.config.ts`, `tests/security.test.ts`, `.github/workflows/ci.yml` — Route/modal code-splitting (`React.lazy` + `manualChunks`), production bundle cleanup, security unit tests, and continuous integration checks.
 
 ## Issues Resolved
 
-| Risk Area | File(s) | Remediation Applied |
-| :--- | :--- | :--- |
-| Unauthenticated Account Payout, Reversal & Alert Profile APIs | `server.ts`, `lib/banking.ts`, `lib/oagFlights.ts` | Added `requireAuthenticatedUser` middleware verifying Supabase Bearer tokens against Supabase Auth before allowing access to `/api/visa-direct/*` payouts/adjustments/reversals/reports, `/api/banking/validate-connection`, and `/api/travel/oag/alerts/profile/:accountId`. Updated client helpers to pass session access tokens cleanly while keeping guest checkout (`/api/payments/settle`, `/api/banking/visa-card-validation`) functional. |
-| Clickjacking & Frame Embedding Header Conflict | `server.ts` | Replaced legacy `X-Frame-Options: SAMEORIGIN` with `Content-Security-Policy: frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com`, blocking arbitrary third-party framing while preserving preview iframe compatibility. |
-| Upstream Error Key Leakage & Metadata Bounds | `server.ts` | Added `sanitizeUpstreamErrorMessage()` to redact query credentials (`apikey`, `api_key`, `key`, `token`, `subscription-key`) and `Bearer` headers from upstream error responses; restricted `/api/payments/settle` metadata entries to bounded primitive scalars (`<= 20` keys, `<= 200` chars per string). |
-| Vulnerable `ws` Dependency | `package.json` | Upgraded `ws` from `8.22.2` to `8.23.1` to resolve known denial-of-service advisories in the WebSocket server runtime. |
-| Payment Card Data & Non-Cryptographic References | `server.ts`, `components/payments/PaymentSettlementPanel.tsx`, `components/flights/FlightBookingFlow.tsx`, `components/pages/RentACarPage.tsx` | Transmitted only tokenized card metadata (`cardLast4`, `cardBrand`, `cardExpiry`), rejected raw PAN/CVV submissions (`400`), and replaced `Math.random()` transaction references with CSPRNG IDs. |
-| State Updater Side Effects & Realtime Sync Resilience | `contexts/PlatformStateContext.tsx`, `App.tsx` | Removed `localStorage` and Supabase side effects from React state updater callbacks, introduced ref-backed deterministic reads (`sharedJourneyRef`, `savedStayIdsRef`, `unifiedBookingsRef`), added cross-tab `window.storage` synchronization and `platform_bookings` realtime updates, guarded realtime handlers with `try/catch` + unmount flags, and stripped PostgREST filter special characters from channel filters. |
-| Small-Viewport Flight Search Popover Overflow | `components/flights/FlightSearchWidget.tsx` | Constrained airport, recent searches, dual-month calendar, and travellers dialog widths with `w-[min(...,...)] max-w-[calc(100vw-2rem)]` and responsive alignment classes (`sm:left-auto sm:right-0 lg:-left-20`). |
-
-## Safeguards Verified
-
-| Control | Location | Verification Status |
-| :--- | :--- | :--- |
-| Authenticated Financial & Alert Endpoints | `server.ts` (`requireAuthenticatedUser`) | Rejects missing/invalid `Authorization: Bearer` tokens with HTTP `401` on all Visa Direct operational endpoints, bank validation, and OAG alert profile endpoints. |
-| PCI-Safe Payment Settlement Guardrail | `server.ts` (`/api/payments/settle`) | Rejects payloads containing `cardCvv` or >4 PAN digits (`400`), restricts verticals outside `['flight', 'short-stay', 'car-hire']` (`403`), caps amounts (`<= 50,000,000`), and sanitizes metadata primitives. |
-| Video Proxy Target Allowlist | `server.ts` (`/api/gemini/video-proxy`) | Restricts proxying strictly to HTTPS URLs on `generativelanguage.googleapis.com` or `*.googleapis.com` and injects API keys server-side only. |
-| Security Response Headers | `server.ts` | Applies `X-Content-Type-Options: nosniff`, `Content-Security-Policy: frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy`. |
-| Server-Side Key Isolation & Rotation Status | `server.ts` (`/api/secrets/rotation-status`) | Keeps all OAG, Visa Direct, Gemini, OpenAI, and Web3 provider keys strictly in `process.env` server-side with redacted prefix status reporting only. |
-| Markdown, URL & CSV Export Sanitization | `components/BlogDetailModal.tsx`, `lib/security.ts` | Renders Markdown with raw HTML disabled, restricts links via `sanitizeSafeUrl` / `isSafeExternalHref`, and neutralizes spreadsheet formula triggers in `escapeCsvCell`. |
-| Production Native ESM Server Execution | `package.json`, `server.ts` | Verified `NODE_ENV=production node server.ts` starts cleanly without `tsx` or devDependencies and serves built assets on `/` (`200 OK`). |
+| Risk Area | Remediation Applied |
+| :--- | :--- |
+| Server-Verified Payments & Protected Receipts | `/api/payments/settle` requires authentication and active standing, verifies transactions against real Stripe, Paystack, or Flutterwave secrets on the server (returning HTTP `503` when no gateway secret is configured), writes verified `payment_settlements` rows exclusively via `service_role`, and rejects browser-created financial receipts via database policies. |
+| Server-Calculated Booking Totals & Status | Stay and platform bookings compute subtotals, taxes, and status strictly on the server (`/api/bookings/stays`, `/api/bookings/platform`, and `computeAuthoritativeStayTotals`) and verify matching settled payments before marking a booking `Confirmed`. Database `WITH CHECK` policies and triggers pin financial amounts and status columns on user updates. |
+| Listing Verification, Featured Boost & Ownership Integrity | Removed client-controlled `featured` and `verified` defaults from `PropertyFormModal.tsx` and client insert payloads. Database policies reject `owner_id IS NULL` and unprivileged `can_publish` accounts, while triggers pin `featured`, `verified`, `status`, and `verification_details` so only moderation or paid server boosts can elevate listings. |
+| Supplier API, AI & Web3 Authorization + Model Allowlist | Enforced authentication and active-account checks across `/api/travel/*`, `/api/gemini/*`, `/api/ai/*`, `/api/web3/*`, `/api/secrets/rotation-status`, and `/api/compliance/*`. Added booking-ownership verification on hotel/car booking endpoints and locked `mapOpenRouterModel` strictly to `ALLOWED_OPENROUTER_MODELS` and `ALLOWED_ALTERNATIVE_AI_MODELS`. |
+| Non-Spoofable Rate Limiting | Restricted `trust proxy` to explicit `TRUST_PROXY_HOPS` or verified single-hop Cloud Run ingress proxies (`169.254.x.x` / `10.x.x.x`), ignoring spoofable `X-Forwarded-For` headers on direct connections, and disabled `X-Powered-By`. |
+| Elimination of Server-Side Raw PAN & CVV Handling | Rejected raw `cardNumber` (>4 digits) and `cardCvv` across all banking, payout, and settlement endpoints via `rejectRawCardSensitiveFields`, accepting only tokenized references (`cardLast4`, `cardBrand`, `cardExpiry`, or gateway `paymentToken`). |
+| Database Enforcement of Account Standing, KYC & Storage | Enforced `profiles.status`, `is_wallet_frozen`, and `can_publish` inside RLS policies and server routes. Marked `kyc-documents` and `user-documents` storage buckets private with owner/admin signed-URL policies, wired KYC document uploads to private storage and `submit_kyc_verification` RPC (`Pending` review status), and prevented client-side instant `Approved` KYC or immediate public `agent` role self-granting. |
+| Admin Governance Isolation & Truthful Financial Ledger | Split sensitive `user_overrides` out of public governance into a `super_admin`-only `user_governance_overrides` table, exposed only sanitized public flags via `GET /api/governance/public`, removed insecure `localStorage` governance overrides, replaced hardcoded Super Admin seed revenue with settled `payment_settlements` totals vs. clearly labeled projected estimates, and moved view counting to `POST /api/properties/:id/view` (`service_role` only). |
+| Hardcoded Config, Demo Content, WebSocket, Tests & Bundle Size | Removed hardcoded Supabase project URL/anon JWT fallbacks, scrubbed Rickroll placeholder URLs, gated local catalog demo listings behind dev opt-in, authenticated WebSocket `/api/live` connections (with account standing check and 2-socket / 10-minute limits), consolidated SQL into one migration, deleted leftover root debug/SQL scripts, updated runtime dependencies (`0` production audit issues), added automated security unit tests (`npm test`), and split heavy routes and Three.js chunks. |
 
 ---
 
 ## PoC Verification
 
-### 1. Authenticated Access Control on Visa Direct & OAG Profile Routes
-1. **Reproduction Before Fix**: Unauthenticated `POST /api/visa-direct/payouts/v3`, `POST /api/visa-direct/adjustment`, `POST /api/banking/validate-connection`, and `GET /api/travel/oag/alerts/profile/:accountId` accepted requests without checking user identity.
-2. **Patch Applied**: Attached `requireAuthenticatedUser` in `server.ts` to validate Supabase `Authorization: Bearer <token>` sessions against Supabase Auth, and updated `lib/banking.ts` and `lib/oagFlights.ts` to include the signed-in user's access token.
-3. **Verification Probe**:
-   - Unauthenticated `POST /api/visa-direct/payouts/v3`, `POST /api/visa-direct/adjustment`, `POST /api/banking/validate-connection`, and `GET /api/travel/oag/alerts/profile/test-account` return HTTP `401` (`Authentication required. Please sign in to access this endpoint.`).
-   - Public capability discovery (`GET /api/banking/visa-capabilities`, `GET /api/travel/oag/status`) and tokenized checkout (`POST /api/payments/settle`) continue to respond `200 OK`.
+All checks below ran live against the updated application and local Express server (`http://127.0.0.1:3000`):
 
-### 2. PCI-Safe Payment Settlement & Metadata Sanitization (`/api/payments/settle`)
-1. **Reproduction Before Fix**: Unbounded nested metadata objects could be attached to settlement payloads, and legacy clients transmitted raw card CVV fields.
-2. **Patch Applied**: `server.ts` rejects any payload containing `cardCvv` or >4 PAN digits (`400 Bad Request`), enforces currency format and upper amount bounds, and restricts metadata entries to bounded primitive scalars.
-3. **Verification Probe**:
-   - Request containing `cardCvv` returns HTTP `400`.
-   - Request with `{ cardLast4: "1234", cardBrand: "Visa", cardExpiry: "12/28" }` returns HTTP `200` with `settlementMode: "sandbox-gateway"` and CSPRNG references.
+1. **Unauthenticated Endpoint Protection (HTTP `401`)**
+   - `GET /api/secrets/rotation-status` -> `401`
+   - `POST /api/payments/settle` -> `401`
+   - `POST /api/travel/hotel-v6/book` -> `401`
+   - `POST /api/gemini/generate` -> `401`
+   - `POST /api/banking/visa-card-validation` -> `401`
+   - `POST /api/compliance/requests` -> `401`
+   - `POST /api/web3/rpc` -> `401`
+   - `POST /api/bookings/stays` -> `401`
 
-### 3. Security Headers & Upstream Error Redaction (`server.ts`)
-1. **Reproduction Before Fix**: `X-Frame-Options: SAMEORIGIN` conflicted with cross-origin workspace iframe previews, and upstream API failures could echo credential query parameters.
-2. **Patch Applied**: Updated middleware to emit `Content-Security-Policy: frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com` and added `sanitizeUpstreamErrorMessage()` across error handlers.
-3. **Verification Probe**:
-   - HTTP responses include `Content-Security-Policy: frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com` and omit `X-Frame-Options`.
+2. **Public Governance Isolation & Security Headers**
+   - `GET /api/governance/public` -> `200`, `user_overrides` / `userOverrides` absent (`false`), `X-Powered-By` header absent (`null`).
 
-### 4. Synchronisation & Responsive Viewport Layout (`PlatformStateContext.tsx`, `App.tsx`, `FlightSearchWidget.tsx`)
-1. **Reproduction Before Fix**: `toggleSavedStay` and `updateSharedJourney` performed storage/network side effects inside React state updaters, cross-tab `storage` and `platform_bookings` realtime updates were absent, and the 600px calendar dialog in `FlightSearchWidget.tsx` risked right-edge clipping on `320px`–`640px` viewports.
-2. **Patch Applied**: Moved storage and Supabase sync calls outside state updaters using synced refs, added `window.storage` and `platform_bookings` realtime subscriptions, wrapped `App.tsx` realtime handlers in `try/catch`, and bounded all flight search picker widths to `max-w-[calc(100vw-2rem)]`.
-3. **Verification Probe**:
-   - TypeScript build (`vite build`), `eslint` (`npm run lint`), and production Node start (`NODE_ENV=production node server.ts`) all pass cleanly with `200 OK` responses on `/`.
+3. **Non-Spoofable Rate Limiter Probe**
+   - Sent 65 rapid `POST /api/security/verify-hash` requests with rotating `X-Forwarded-For: 203.0.113.<n>` headers.
+   - Server enforced the socket connection bucket regardless of header rotation and returned HTTP `429` at request #61.
+
+4. **Authenticated WebSocket Bridge (`/api/live`)**
+   - Connected an unauthenticated WebSocket client to `ws://127.0.0.1:3000/api/live` using protocol `afriestate-live`.
+   - Server rejected the session with `{"type":"error","error":"Authentication required for Live voice sessions."}` and closed the socket with code `1008` (`Authentication required`).
+
+5. **Static Checks, Security Unit Tests & Production Build**
+   - `npm run typecheck && npm run lint`: `tsc --noEmit` completed with 0 errors.
+   - `npm test`: All 5 security unit tests passed (`mapOpenRouterModel` allowlisting, `computeAuthoritativeStayTotals` pricing math, `rejectRawCardSensitiveFields` PAN/CVV rejection, `resolveClientBucketIp` IP resolution, and `sanitizeSafeUrl` / `escapeCsvCell` protections).
+   - `npm audit --omit=dev`: Reported 0 production dependency vulnerabilities.
+   - `npm run build` (`vite build`): Compiled cleanly with code-split route chunks and isolated `three`, `supabase`, `maps`, `icons`, and `markdown` vendor chunks.

@@ -17,47 +17,27 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
   TrashIcon,
-  UserGroupIcon,
-  CalendarDaysIcon,
-  ChatBubbleLeftRightIcon,
-  ChartBarIcon,
-  Cog6ToothIcon,
-  MegaphoneIcon,
-  BanknotesIcon,
   ExclamationCircleIcon,
   PhotoIcon,
 } from '@heroicons/react/24/outline';
-import { CheckBadgeIcon, StarIcon } from '@heroicons/react/24/solid';
+import { StarIcon } from '@heroicons/react/24/solid';
 import { ListingType, PropertyStatus, PropertyType, type Property } from '../../types';
-import { FLAGSHIP_AFRICAN_GRAND_HOTEL, type StayPropertyProfile } from '../../data/stayDetailData';
+import { createDefaultStayProfileTemplate, type StayPropertyProfile } from '../../data/stayDetailData';
 import { publishHotelListing, saveHotelRegistration } from '../../lib/data';
 import { generateListingSignature, sanitizeText } from '../../lib/security';
 import ImageDropzoneUploader, { type PresetImageOption } from '../ImageDropzoneUploader';
 import BrandLogo from '../BrandLogo';
+import HotelCommandCentre from '../hotel/HotelCommandCentre';
 
 interface HotelRegistrationPageProps {
   onBack: () => void;
   onSignInClick: () => void;
   onPublishHotel?: (stayProfile: StayPropertyProfile, propertyRecord: Property) => void;
   onViewLiveStays?: () => void;
+  initialMode?: ViewMode;
 }
 
 type ViewMode = 'landing' | 'wizard' | 'submitted' | 'command-center';
-type CommandTab =
-  | 'Overview'
-  | 'Bookings'
-  | 'Calendar'
-  | 'Rooms'
-  | 'Rates'
-  | 'Guests'
-  | 'Messages'
-  | 'Reviews'
-  | 'Analytics'
-  | 'Marketing'
-  | 'Payments'
-  | 'Property'
-  | 'Team'
-  | 'Settings';
 
 interface RoomTypeDraft {
   id: string;
@@ -73,22 +53,6 @@ interface RoomTypeDraft {
   baseRate: number;
   amenities: string[];
   photoCount: number;
-}
-
-interface ArrivalBooking {
-  id: string;
-  guest: string;
-  room: string;
-  checkIn: string;
-  channel: string;
-  status: 'Confirmed' | 'Checked In' | 'Modified' | 'Cancelled';
-}
-
-interface CopilotCard {
-  id: string;
-  message: string;
-  impact: string;
-  status: 'active' | 'applied' | 'dismissed';
 }
 
 const DRAFT_STORAGE_KEY = 'afriestate_hotel_reg_draft_v2';
@@ -216,28 +180,12 @@ const GALLERY_CATEGORIES = [
   'Surroundings',
 ];
 
-const COMMAND_NAV_ITEMS: { id: CommandTab; icon: React.ElementType }[] = [
-  { id: 'Overview', icon: HomeModernIcon },
-  { id: 'Bookings', icon: CheckBadgeIcon },
-  { id: 'Calendar', icon: CalendarDaysIcon },
-  { id: 'Rooms', icon: KeyIcon },
-  { id: 'Rates', icon: BanknotesIcon },
-  { id: 'Guests', icon: UserGroupIcon },
-  { id: 'Messages', icon: ChatBubbleLeftRightIcon },
-  { id: 'Reviews', icon: StarIcon },
-  { id: 'Analytics', icon: ChartBarIcon },
-  { id: 'Marketing', icon: MegaphoneIcon },
-  { id: 'Payments', icon: CurrencyDollarIcon },
-  { id: 'Property', icon: BuildingOffice2Icon },
-  { id: 'Team', icon: ShieldCheckIcon },
-  { id: 'Settings', icon: Cog6ToothIcon },
-];
-
 const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
   onBack,
   onSignInClick,
   onPublishHotel,
   onViewLiveStays,
+  initialMode,
 }) => {
   const { addToast } = useToast();
   const { currentUser } = usePlatformState();
@@ -253,7 +201,10 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
     }
   }, [savedDraftRaw]);
 
-  const [mode, setMode] = useState<ViewMode>('landing');
+  const [mode, setMode] = useState<ViewMode>(initialMode || 'landing');
+  useEffect(() => {
+    if (initialMode) setMode(initialMode);
+  }, [initialMode]);
   const [stage, setStage] = useState<number>(savedDraft?.stage || 1);
 
   // Stage 1 State
@@ -391,54 +342,6 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
   // Stage 9 State (Compliance & Preview)
   const [legalChecks, setLegalChecks] = useState<boolean[]>(savedDraft?.legalChecks || [false, false, false, false, false]);
   const [previewTab, setPreviewTab] = useState<'Photos' | 'Rooms' | 'Amenities' | 'Location' | 'Reviews'>('Photos');
-
-  // Hotel Command Center State (Post-Submission)
-  const [commandTab, setCommandTab] = useState<CommandTab>('Overview');
-  const [arrivals, setArrivals] = useState<ArrivalBooking[]>([
-    { id: 'BK-901', guest: 'John Smith', room: 'Deluxe King', checkIn: '14:00', channel: 'AfriEstate', status: 'Confirmed' },
-    { id: 'BK-902', guest: 'Maria Silva', room: 'Suite', checkIn: '15:00', channel: 'Website', status: 'Confirmed' },
-    { id: 'BK-903', guest: 'Kofi Mensah', room: 'Executive Ocean Suite', checkIn: '16:30', channel: 'Corporate', status: 'Confirmed' },
-  ]);
-  const [copilotItems, setCopilotItems] = useState<CopilotCard[]>([
-    {
-      id: 'cp-1',
-      message: 'Occupancy is 18% lower than expected next weekend.',
-      impact: '+11 projected room nights',
-      status: 'active',
-    },
-    {
-      id: 'cp-2',
-      message: 'Three competing hotels reduced their rates by 8%.',
-      impact: 'Protect conversion on Flexible Rate',
-      status: 'active',
-    },
-    {
-      id: 'cp-3',
-      message: "I recommend increasing Friday's rate by 6%.",
-      impact: '+R18,400 incremental weekend RevPAR',
-      status: 'active',
-    },
-    {
-      id: 'cp-4',
-      message: 'You have 14 unbooked rooms for the conference period.',
-      impact: 'Activate corporate block rate',
-      status: 'active',
-    },
-  ]);
-  const [autoMessages, setAutoMessages] = useState<Record<string, boolean>>({
-    'Booking confirmation': true,
-    'Payment confirmation': true,
-    'Pre-arrival reminder': true,
-    'Check-in instructions': true,
-    'Welcome message': true,
-    'Check-out reminder': true,
-    'Review request': false,
-  });
-  const [managedProperties, setManagedProperties] = useState([
-    { name: 'The Cape Meridian Hotel', city: 'Cape Town', status: 'Verified', rooms: 142 },
-    { name: 'Lusaka Grand Hotel', city: 'Lusaka', status: 'Verification', rooms: 118 },
-    { name: 'Luanda Business Hotel', city: 'Luanda', status: 'Verified', rooms: 96 },
-  ]);
 
   // Real-time password strength checks
   const passwordChecks = useMemo(() => {
@@ -1065,8 +968,7 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
       }
     };
 
-    const stayProfile: StayPropertyProfile = {
-      ...FLAGSHIP_AFRICAN_GRAND_HOTEL,
+    const stayProfile: StayPropertyProfile = createDefaultStayProfileTemplate({
       id: hotelId,
       name: cleanName,
       subtitle: `${parsedStars}-Star ${sanitizeText(hotelType, 40)}`,
@@ -1097,11 +999,16 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
         aiTags: ['Verified Partner', cleanCity],
       })),
       specs: {
-        ...FLAGSHIP_AFRICAN_GRAND_HOTEL.specs,
         rooms: roomTypes.reduce((sum, r) => sum + (Number(r.availableCount) || 10), 0),
+        floors: 1,
+        opened: new Date().getFullYear(),
+        lastRenovated: new Date().getFullYear(),
+        languages: 'English',
+        checkIn: '14:00',
+        checkOut: '11:00',
       },
       investmentEligible: false,
-    };
+    });
 
     const propertyRecord: Property = {
       id: hotelId,
@@ -1600,395 +1507,56 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
   }
 
   // ---------------------------------------------------------------------------
-  // VIEW 4: HOTEL COMMAND CENTER & MULTI-PROPERTY OS (Sections 42 - 51)
+  // VIEW 4: HOTEL COMMAND CENTRE & HOSPITALITY OPERATING SYSTEM
   // ---------------------------------------------------------------------------
   if (mode === 'command-center') {
-    const channelTotal = 42 + 18 + 31 + 12;
-
     return (
-      <div className="min-h-screen bg-[#FAF8F5] dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row">
-        {/* Left Navigation Sidebar */}
-        <aside className="lg:w-64 shrink-0 bg-[#0B1F1A] text-white p-5 flex flex-col justify-between">
-          <div className="space-y-6">
-            <div className="flex items-center gap-3">
-              <BrandLogo size="sm" />
-              <div className="min-w-0">
-                <p className="text-xs font-bold uppercase tracking-widest text-amber-300">AFRIESTATE</p>
-                <h2 className="text-base font-bold font-heading text-white mt-0.5 truncate">Hotel Command Center</h2>
-              </div>
-            </div>
-
-            <nav className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-1">
-              {COMMAND_NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const active = commandTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setCommandTab(item.id)}
-                    className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
-                      active
-                        ? 'bg-amber-400 text-slate-950'
-                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.id}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-
-          <div className="pt-6 mt-6 border-t border-white/10 space-y-2">
-            <button
-              type="button"
-              onClick={() => {
-                setStage(1);
-                setMode('wizard');
-              }}
-              className="w-full py-2.5 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-amber-300 transition-colors"
-            >
-              + Add Another Property
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('landing')}
-              className="w-full py-2 px-3 rounded-lg text-xs text-slate-300 hover:text-white"
-            >
-              Exit Command Center
-            </button>
-          </div>
-        </aside>
-
-        {/* Main Workspace */}
-        <main className="flex-1 p-5 sm:p-8 lg:p-10 space-y-8 overflow-x-hidden">
-          {/* Header Banner */}
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-6">
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-widest text-emerald-700 dark:text-amber-300">
-                GOOD MORNING, {hotelName.toUpperCase()}
-              </p>
-              <h1 className="text-2xl sm:text-3xl font-bold font-heading text-slate-900 dark:text-white mt-0.5">
-                Your hotel is live. · {commandTab}
-              </h1>
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const idx = COMMAND_NAV_ITEMS.findIndex((i) => i.id === commandTab);
-                  if (idx > 0) setCommandTab(COMMAND_NAV_ITEMS[idx - 1].id);
-                  else setMode('submitted');
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                <ArrowLeftIcon className="w-3.5 h-3.5" />
-                <span>Back</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setStage(9);
-                  setMode('wizard');
-                }}
-                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                Edit Listing Details
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const idx = COMMAND_NAV_ITEMS.findIndex((i) => i.id === commandTab);
-                  if (idx < COMMAND_NAV_ITEMS.length - 1) setCommandTab(COMMAND_NAV_ITEMS[idx + 1].id);
-                  else addToast('Live rate sync pushed across all connected channels.', 'success');
-                }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0B1F1A] hover:bg-emerald-900 dark:bg-amber-400 dark:hover:bg-amber-300 text-white dark:text-slate-950 text-xs font-bold"
-              >
-                <span>
-                  {COMMAND_NAV_ITEMS.findIndex((i) => i.id === commandTab) < COMMAND_NAV_ITEMS.length - 1
-                    ? 'Next Module'
-                    : 'Sync Channels'}
-                </span>
-                <ArrowRightIcon className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Persistent 5-KPI Command Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-4">
-            {[
-              { label: 'Occupancy', value: '78%' },
-              { label: 'Bookings', value: '126' },
-              { label: 'Revenue', value: 'R428,600' },
-              { label: 'ADR', value: 'R2,380' },
-              { label: 'RevPAR', value: 'R1,856' },
-            ].map((kpi) => (
-              <div
-                key={kpi.label}
-                className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5"
-              >
-                <p className="text-xs text-slate-500 dark:text-slate-400">{kpi.label}</p>
-                <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
-                  {kpi.value}
-                </p>
-              </div>
-            ))}
-          </div>
-
-          {/* Section 43 + Section 46: Today's Arrivals & AI Hotel Copilot */}
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-            {/* Today's Arrivals Booking Management */}
-            <div className="xl:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-lg font-bold font-heading text-slate-900 dark:text-white">
-                  Today&apos;s Arrivals
-                </h3>
-                <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                  {arrivals.length} reservations
-                </span>
-              </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse min-w-[540px]">
-                  <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500">
-                      <th className="py-2.5 pr-3">Guest</th>
-                      <th className="py-2.5 px-3">Room</th>
-                      <th className="py-2.5 px-3">Check-in</th>
-                      <th className="py-2.5 px-3">Status</th>
-                      <th className="py-2.5 pl-3 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs sm:text-sm">
-                    {arrivals.map((bk) => (
-                      <tr key={bk.id}>
-                        <td className="py-3 pr-3 font-semibold text-slate-900 dark:text-white">{bk.guest}</td>
-                        <td className="py-3 px-3 text-slate-600 dark:text-slate-300">{bk.room}</td>
-                        <td className="py-3 px-3 font-mono tabular-nums text-slate-700 dark:text-slate-300">{bk.checkIn}</td>
-                        <td className="py-3 px-3">
-                          <span
-                            className={`text-xs font-semibold ${
-                              bk.status === 'Checked In'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : bk.status === 'Cancelled'
-                                ? 'text-rose-600 dark:text-rose-400'
-                                : 'text-amber-700 dark:text-amber-300'
-                            }`}
-                          >
-                            {bk.status}
-                          </span>
-                        </td>
-                        <td className="py-3 pl-3 text-right">
-                          <div className="inline-flex flex-wrap gap-1.5 justify-end">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setArrivals((prev) =>
-                                  prev.map((item) =>
-                                    item.id === bk.id ? { ...item, status: 'Checked In' } : item
-                                  )
-                                );
-                                addToast(`${bk.guest} checked into ${bk.room}.`, 'success');
-                              }}
-                              className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold"
-                            >
-                              Check in
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => addToast(`Direct pre-arrival welcome message dispatched to ${bk.guest}.`, 'success')}
-                              className="px-2.5 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold"
-                            >
-                              Message
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setArrivals((prev) =>
-                                  prev.map((item) =>
-                                    item.id === bk.id ? { ...item, status: 'Cancelled' } : item
-                                  )
-                                );
-                              }}
-                              className="px-2.5 py-1 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px] font-semibold"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            {/* Section 46: AI Hotel Copilot */}
-            <div className="xl:col-span-5 bg-[#0B1F1A] text-white rounded-2xl p-6 space-y-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <SparklesIcon className="w-5 h-5 text-amber-300" />
-                  <h3 className="text-lg font-bold font-heading text-white">AI Hotel Copilot</h3>
-                </div>
-                <span className="text-xs font-mono text-emerald-300">Live Revenue Advisor</span>
-              </div>
-
-              <div className="space-y-3">
-                {copilotItems
-                  .filter((c) => c.status !== 'dismissed')
-                  .map((item) => (
-                    <div
-                      key={item.id}
-                      className="rounded-xl bg-white/5 border border-white/10 p-4 space-y-2.5"
-                    >
-                      <p className="text-sm text-white font-medium">&ldquo;{item.message}&rdquo;</p>
-                      <p className="text-xs text-amber-300 font-mono">{item.impact}</p>
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCopilotItems((prev) =>
-                              prev.map((c) => (c.id === item.id ? { ...c, status: 'applied' } : c))
-                            );
-                            addToast(`Copilot action applied: ${item.impact}`, 'success');
-                          }}
-                          disabled={item.status === 'applied'}
-                          className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold disabled:opacity-60"
-                        >
-                          {item.status === 'applied' ? 'Applied' : 'Apply recommendation'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => addToast(`Analyzing demand elasticity for: ${item.message}`, 'info')}
-                          className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-white text-xs font-semibold"
-                        >
-                          Analyze
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCopilotItems((prev) =>
-                              prev.map((c) => (c.id === item.id ? { ...c, status: 'dismissed' } : c))
-                            )
-                          }
-                          className="px-3 py-1.5 rounded-lg text-slate-400 hover:text-white text-xs"
-                        >
-                          Dismiss
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-              </div>
-            </div>
-          </div>
-
-          {/* Section 44 + 45 + 51: Omnichannel Central Inventory, Automated Messaging & My Properties */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Omnichannel Inventory */}
-            <div className="lg:col-span-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-              <h3 className="text-base font-bold font-heading text-slate-900 dark:text-white">
-                Omnichannel Central Inventory
-              </h3>
-              <div className="space-y-2.5 text-sm">
-                {[
-                  { channel: 'AfriEstate', rooms: 42 },
-                  { channel: 'Hotel Website', rooms: 18 },
-                  { channel: 'Partner OTA', rooms: 31 },
-                  { channel: 'Corporate', rooms: 12 },
-                ].map((ch) => (
-                  <div key={ch.channel} className="flex items-center justify-between py-1.5 border-b border-slate-100 dark:border-slate-800">
-                    <span className="text-slate-700 dark:text-slate-300">{ch.channel}</span>
-                    <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-white">
-                      {ch.rooms} rooms
-                    </span>
-                  </div>
-                ))}
-              </div>
-              <div className="rounded-xl bg-[#FAF8F5] dark:bg-slate-800 p-4 flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-amber-300">
-                  CENTRAL INVENTORY
-                </span>
-                <span className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                  {channelTotal} total rooms
-                </span>
-              </div>
-            </div>
-
-            {/* Automated Guest Communication */}
-            <div className="lg:col-span-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-              <h3 className="text-base font-bold font-heading text-slate-900 dark:text-white">
-                Automated Guest Messaging
-              </h3>
-              <div className="rounded-xl bg-[#FAF8F5] dark:bg-slate-800 p-3.5 text-xs text-slate-700 dark:text-slate-200">
-                &ldquo;Welcome to {hotelName}. We look forward to welcoming you.&rdquo;
-              </div>
-              <div className="space-y-2">
-                {Object.entries(autoMessages).map(([msgKey, enabled]) => (
-                  <label key={msgKey} className="flex items-center justify-between text-xs sm:text-sm cursor-pointer">
-                    <span className="text-slate-700 dark:text-slate-300">{msgKey}</span>
-                    <input
-                      type="checkbox"
-                      checked={enabled}
-                      onChange={() =>
-                        setAutoMessages((prev) => ({ ...prev, [msgKey]: !prev[msgKey] }))
-                      }
-                      className="h-4 w-4 rounded text-emerald-700"
-                    />
-                  </label>
-                ))}
-              </div>
-            </div>
-
-            {/* Multiple Hotel Management (Section 51) */}
-            <div className="lg:col-span-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-base font-bold font-heading text-slate-900 dark:text-white">
-                  My Properties
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setManagedProperties((prev) => [
-                      ...prev,
-                      { name: 'Zanzibar Cove Resort', city: 'Zanzibar', status: 'Verification', rooms: 64 },
-                    ]);
-                    addToast('New property added to portfolio.', 'success');
-                  }}
-                  className="text-xs font-bold text-emerald-700 dark:text-amber-300 hover:underline"
-                >
-                  + Add Another Property
-                </button>
-              </div>
-              <div className="space-y-3">
-                {managedProperties.map((prop) => (
-                  <div
-                    key={prop.name}
-                    className="p-3.5 rounded-xl bg-[#FAF8F5] dark:bg-slate-800 flex items-center justify-between"
-                  >
-                    <div>
-                      <p className="text-sm font-bold text-slate-900 dark:text-white">{prop.name}</p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {prop.city} · {prop.rooms} rooms
-                      </p>
-                    </div>
-                    <span
-                      className={`text-xs font-bold ${
-                        prop.status === 'Verified'
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-amber-700 dark:text-amber-300'
-                      }`}
-                    >
-                      {prop.status}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </main>
-      </div>
+      <HotelCommandCentre
+        initialSeed={{
+          hotelName,
+          hotelType,
+          starRating: parseInt(starRating, 10) || 5,
+          city: hotelCity,
+          country: hotelCountry,
+          street: hotelStreet,
+          phone: phoneNumber ? `${phoneCode} ${phoneNumber}` : '',
+          email: businessEmail,
+          baseCurrency,
+          buildingsCount,
+          floorsCount,
+          totalRoomsCount,
+          checkInTime,
+          checkOutTime,
+          cancellationPolicy,
+          taxNumber,
+          regNumber,
+          amenities: selectedAmenities,
+          flexibleRate,
+          roomTypes: roomTypes.map((rt) => ({
+            id: rt.id,
+            name: rt.name,
+            category: rt.category,
+            bedConfig: rt.bedConfig,
+            maxAdults: rt.maxAdults,
+            maxChildren: rt.maxChildren,
+            sizeSqm: rt.sizeSqm,
+            availableCount: rt.availableCount,
+            baseRate: rt.baseRate,
+            amenities: rt.amenities,
+          })),
+        }}
+        onExitCommandCenter={() => setMode('landing')}
+        onAddNewPropertyWizard={() => {
+          setStage(1);
+          setMode('wizard');
+        }}
+        onEditListingWizard={() => {
+          setStage(9);
+          setMode('wizard');
+        }}
+        onViewLiveStays={onViewLiveStays}
+        onToast={addToast}
+      />
     );
   }
 

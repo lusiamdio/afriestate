@@ -1285,15 +1285,20 @@ const DocumentVaultView: React.FC<{
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
-      const newDoc = await addUserDocument(user.username, file);
-      setDocs((prev) => [newDoc, ...prev]);
-      addToast(
-        newDoc.sha256Hash
-          ? `Uploaded "${file.name}" · SHA-256 fingerprint computed (${newDoc.sha256Hash.slice(0, 12)}...).`
-          : `Uploaded "${file.name}" to your private vault.`,
-        'success'
-      );
-      e.target.value = '';
+      try {
+        const newDoc = await addUserDocument(user.username, file);
+        setDocs((prev) => [newDoc, ...prev]);
+        addToast(
+          newDoc.sha256Hash
+            ? `Uploaded "${file.name}" · SHA-256 fingerprint computed (${newDoc.sha256Hash.slice(0, 12)}...).`
+            : `Uploaded "${file.name}" to your private vault.`,
+          'success'
+        );
+      } catch (err: any) {
+        addToast(err?.message || 'Unable to upload document to private storage.', 'error');
+      } finally {
+        e.target.value = '';
+      }
     }
   };
 

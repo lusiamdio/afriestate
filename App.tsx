@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { Suspense, useState, useEffect, useMemo, useRef } from 'react';
 import { ArrowRightIcon } from '@heroicons/react/24/outline';
-import { supabase } from './lib/supabase';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
 import Header from './components/Header';
 import Footer from './components/Footer';
 import Hero from './components/Hero';
@@ -16,10 +16,9 @@ import ScheduleTourModal from './components/ScheduleTourModal';
 import MarketInsights from './components/MarketInsights';
 import MarketPriceInsightCard from './components/MarketPriceInsightCard';
 import RecommendedProperties from './components/RecommendedProperties';
-import PropertyDetailPage from './components/pages/PropertyDetailPage';
 import CompareBar from './components/CompareBar';
 import CompareModal from './components/CompareModal';
-import AuthPage, { type AuthView } from './components/pages/AuthPage';
+import type { AuthView } from './components/pages/AuthPage';
 import PropertyFormModal from './components/PropertyFormModal';
 import ServiceListingFormModal from './components/ServiceListingFormModal';
 import FinancialServices from './components/FinancialServices';
@@ -62,7 +61,6 @@ import {
 import type { StayPropertyProfile } from './data/stayDetailData';
 import PersonalizedMatches from './components/PersonalizedMatches';
 import AgentContactModal from './components/AgentContactModal';
-import VRTourModal from './components/VRTourModal';
 import NeighborhoodSection from './components/NeighborhoodSection';
 import BlogSection from './components/BlogSection';
 import { BookmarkIcon, ChatBubbleLeftRightIcon } from './components/icons/ActionIcons';
@@ -91,28 +89,6 @@ import PropertyVerificationModal from './components/PropertyVerificationModal';
 import { evaluatePropertyAgainstInvestmentAlerts } from './lib/investmentAlerts';
 import { GoogleMapsProvider } from './components/maps/GoogleMapsProvider';
 
-import SuperAdminDashboard from './components/dashboards/SuperAdminDashboard';
-
-// Page components
-import AboutPage from './components/pages/AboutPage';
-import ContactPage from './components/pages/ContactPage';
-import ServicesPage from './components/pages/ServicesPage';
-import PricingPage from './components/pages/PricingPage';
-import RentACarPage from './components/pages/RentACarPage';
-import FindWellnessPage from './components/pages/FindWellnessPage';
-import BookAStayPage from './components/pages/BookAStayPage';
-import NeighborhoodExplorerPage from './components/pages/NeighborhoodExplorerPage';
-import FindProfessionalPage from './components/pages/FindProfessionalPage';
-import HotelRegistrationPage from './components/pages/HotelRegistrationPage';
-import ServiceListingPage from './components/pages/ServiceListingPage';
-import DashboardPortalPage from './components/pages/DashboardPortalPage';
-import BookFlightsPage from './components/pages/BookFlightsPage';
-import ComparePropertiesPage from './components/pages/ComparePropertiesPage';
-import {
-  PrivacyPolicyPage,
-  DataProtectionPage,
-  PopiaCompliancePage,
-} from './components/pages/LegalCompliancePages';
 import { usePlatformState } from './contexts/PlatformStateContext';
 import {
   applyClientSeoMetadata,
@@ -121,6 +97,43 @@ import {
   resolveRouteFromLocation,
   type AppPage,
 } from './lib/seoRouting';
+
+const SuperAdminDashboard = React.lazy(() => import('./components/dashboards/SuperAdminDashboard'));
+const AuthPage = React.lazy(() => import('./components/pages/AuthPage'));
+const PropertyDetailPage = React.lazy(() => import('./components/pages/PropertyDetailPage'));
+const VRTourModal = React.lazy(() => import('./components/VRTourModal'));
+const AboutPage = React.lazy(() => import('./components/pages/AboutPage'));
+const ContactPage = React.lazy(() => import('./components/pages/ContactPage'));
+const ServicesPage = React.lazy(() => import('./components/pages/ServicesPage'));
+const PricingPage = React.lazy(() => import('./components/pages/PricingPage'));
+const RentACarPage = React.lazy(() => import('./components/pages/RentACarPage'));
+const FindWellnessPage = React.lazy(() => import('./components/pages/FindWellnessPage'));
+const BookAStayPage = React.lazy(() => import('./components/pages/BookAStayPage'));
+const NeighborhoodExplorerPage = React.lazy(() => import('./components/pages/NeighborhoodExplorerPage'));
+const FindProfessionalPage = React.lazy(() => import('./components/pages/FindProfessionalPage'));
+const HotelRegistrationPage = React.lazy(() => import('./components/pages/HotelRegistrationPage'));
+const ServiceListingPage = React.lazy(() => import('./components/pages/ServiceListingPage'));
+const DashboardPortalPage = React.lazy(() => import('./components/pages/DashboardPortalPage'));
+const BookFlightsPage = React.lazy(() => import('./components/pages/BookFlightsPage'));
+const ComparePropertiesPage = React.lazy(() => import('./components/pages/ComparePropertiesPage'));
+const PrivacyPolicyPage = React.lazy(() =>
+  import('./components/pages/LegalCompliancePages').then((m) => ({ default: m.PrivacyPolicyPage }))
+);
+const DataProtectionPage = React.lazy(() =>
+  import('./components/pages/LegalCompliancePages').then((m) => ({ default: m.DataProtectionPage }))
+);
+const PopiaCompliancePage = React.lazy(() =>
+  import('./components/pages/LegalCompliancePages').then((m) => ({ default: m.PopiaCompliancePage }))
+);
+
+const RouteLoadingFallback: React.FC = () => (
+  <div className="min-h-[50vh] flex items-center justify-center px-6 py-16">
+    <div className="flex items-center gap-3 text-sm font-medium text-slate-500 dark:text-slate-300">
+      <span className="h-4 w-4 rounded-full border-2 border-emerald-600 border-t-transparent animate-spin" />
+      <span>Loading experience...</span>
+    </div>
+  </div>
+);
 
 type Page = AppPage;
 
@@ -192,6 +205,7 @@ const App: React.FC = () => {
     initialResolvedRoute.propertyId
   );
   const [transportListMode, setTransportListMode] = useState<'hire' | 'sale'>('hire');
+  const [hotelRegInitialMode, setHotelRegInitialMode] = useState<'landing' | 'command-center'>('landing');
   const [filters, setFilters] = useState<SearchFilters>(initialFilters);
   const allPropertiesRef = useRef<Property[]>([]);
 
@@ -266,6 +280,9 @@ const App: React.FC = () => {
     }
 
     const didChangePage = page !== targetPage;
+    if (targetPage !== 'hotel-registration') {
+      setHotelRegInitialMode('landing');
+    }
     setPage(targetPage);
 
     const scrollNow = () => {
@@ -553,6 +570,12 @@ const App: React.FC = () => {
       setSessionUser(hydratedUser);
     };
 
+    if (!isSupabaseConfigured) {
+      setIsAuthLoading(false);
+      setAuthLoading(false);
+      return;
+    }
+
     supabase.auth
       .getSession()
       .then(({ data: { session } }) => hydrateAuthenticatedUser(session))
@@ -575,6 +598,7 @@ const App: React.FC = () => {
 
   // Real-time properties subscription
   useEffect(() => {
+    if (!isSupabaseConfigured) return;
     let active = true;
     const propertiesChannel = supabase
       .channel('public:properties')
@@ -602,7 +626,7 @@ const App: React.FC = () => {
 
   // Real-time user specific data subscriptions
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUser || !isSupabaseConfigured) return;
     let active = true;
     const safeFilterUsername = currentUser.username.replace(/[,()"\\*]/g, '').trim();
 
@@ -895,7 +919,7 @@ const App: React.FC = () => {
   useEffect(() => {
     const fetchData = async () => {
         setIsLoadingProperties(true);
-        const allProps = await getProperties(false);
+        const allProps = await getProperties();
         let savedViews: Record<string, number> = {};
         try {
           const raw = localStorage.getItem('afriestate_view_counts');
@@ -2128,6 +2152,10 @@ const App: React.FC = () => {
               investmentProperties={governedInvestmentProperties}
               canOpenSuperAdmin={isSuperAdminSession}
               onOpenSuperAdmin={() => setIsSuperAdminLoggedIn(true)}
+              onOpenHotelCommandCenter={() => {
+                setHotelRegInitialMode('command-center');
+                navigateToPage('hotel-registration');
+              }}
               tourRequests={tourRequests}
               receivedInquiries={receivedInquiries}
               savedSearches={savedSearches}
@@ -2191,6 +2219,7 @@ const App: React.FC = () => {
           if (!flags.hotelRegistration) return renderPausedModuleNotice('Hotel Partner Onboarding');
           return (
             <HotelRegistrationPage
+              initialMode={hotelRegInitialMode}
               onBack={() => scrollToSection('home')}
               onSignInClick={() => openAuthPage('login')}
               onPublishHotel={(stayProfile, propertyRecord) => {
@@ -2280,61 +2309,65 @@ const App: React.FC = () => {
                     />
                   </div>
                   
-                  <section id="just-listed" className="py-16 lg:py-24 bg-brand-light dark:bg-slate-950 relative z-10">
-                  <div className="w-full px-4 sm:px-6 lg:px-10">
-                      <div className="flex flex-col items-center mb-14">
-                          <div className="w-12 h-1 bg-brand-secondary mb-6"></div>
-                          <h2 className="text-4xl md:text-5xl font-black text-center text-brand-dark dark:text-white font-heading">Just Listed</h2>
-                          <p className="mt-4 text-slate-500 dark:text-slate-400 font-light text-center max-w-2xl text-lg">Discover the newest properties added to our exclusive collection. Your next investment starts here.</p>
-                      </div>
-                      <PropertyList 
-                          properties={recentProperties}
-                          currentUser={currentUser}
-                          onSaveToggle={handleSaveToggle}
-                          savedPropertyIds={savedPropertyIds}
-                          onOpenCalculator={handleOpenCalculator}
-                          onOpenTourModal={handleOpenTourModal}
-                          onFindSimilar={handleFindSimilar}
-                          onOpenDetailModal={handleOpenDetailModal}
-                          onToggleCompare={handleToggleCompare}
-                          onOpenVRTour={handleOpenVRTour}
-                          compareList={compareList}
-                          onEdit={handleEditProperty}
-                          onDelete={handleDeleteProperty}
-                          isLoading={isLoadingProperties}
-                          enquiryCounts={computedEnquiryCounts}
-                          averageEnquiryCount={averageEnquiryCount}
-                      />
-                  </div>
-                  </section>
+                  {(isLoadingProperties || recentProperties.length > 0) && (
+                    <section id="just-listed" className="py-16 lg:py-24 bg-brand-light dark:bg-slate-950 relative z-10">
+                    <div className="w-full px-4 sm:px-6 lg:px-10">
+                        <div className="flex flex-col items-center mb-14">
+                            <div className="w-12 h-1 bg-brand-secondary mb-6"></div>
+                            <h2 className="text-4xl md:text-5xl font-black text-center text-brand-dark dark:text-white font-heading">Just Listed</h2>
+                            <p className="mt-4 text-slate-500 dark:text-slate-400 font-light text-center max-w-2xl text-lg">Discover the newest properties added to our exclusive collection. Your next investment starts here.</p>
+                        </div>
+                        <PropertyList 
+                            properties={recentProperties}
+                            currentUser={currentUser}
+                            onSaveToggle={handleSaveToggle}
+                            savedPropertyIds={savedPropertyIds}
+                            onOpenCalculator={handleOpenCalculator}
+                            onOpenTourModal={handleOpenTourModal}
+                            onFindSimilar={handleFindSimilar}
+                            onOpenDetailModal={handleOpenDetailModal}
+                            onToggleCompare={handleToggleCompare}
+                            onOpenVRTour={handleOpenVRTour}
+                            compareList={compareList}
+                            onEdit={handleEditProperty}
+                            onDelete={handleDeleteProperty}
+                            isLoading={isLoadingProperties}
+                            enquiryCounts={computedEnquiryCounts}
+                            averageEnquiryCount={averageEnquiryCount}
+                        />
+                    </div>
+                    </section>
+                  )}
 
-                  <section id="featured-listings" className="py-16 lg:py-24 bg-white dark:bg-slate-900">
-                  <div className="w-full px-4 sm:px-6 lg:px-10">
-                      <div className="flex flex-col items-center mb-14">
-                          <div className="w-12 h-1 bg-brand-secondary mb-6"></div>
-                          <h2 className="text-4xl md:text-5xl font-black text-center text-brand-dark dark:text-white font-heading">{t.app.featuredListings}</h2>
-                          <p className="mt-4 text-slate-500 dark:text-slate-400 font-light text-center max-w-2xl text-lg">Curated selections that represent the pinnacle of luxury, comfort, and value across the continent.</p>
-                      </div>
-                      <PropertyList 
-                      properties={featuredProperties}
-                      currentUser={currentUser}
-                      onSaveToggle={handleSaveToggle}
-                      savedPropertyIds={savedPropertyIds}
-                      onOpenCalculator={handleOpenCalculator}
-                      onOpenTourModal={handleOpenTourModal}
-                      onFindSimilar={handleFindSimilar}
-                      onOpenDetailModal={handleOpenDetailModal}
-                      onToggleCompare={handleToggleCompare}
-                      onOpenVRTour={handleOpenVRTour}
-                      compareList={compareList}
-                      onEdit={handleEditProperty}
-                      onDelete={handleDeleteProperty}
-                      isLoading={isLoadingProperties}
-                      enquiryCounts={computedEnquiryCounts}
-                      averageEnquiryCount={averageEnquiryCount}
-                      />
-                  </div>
-                  </section>
+                  {(isLoadingProperties || featuredProperties.length > 0) && (
+                    <section id="featured-listings" className="py-16 lg:py-24 bg-white dark:bg-slate-900">
+                    <div className="w-full px-4 sm:px-6 lg:px-10">
+                        <div className="flex flex-col items-center mb-14">
+                            <div className="w-12 h-1 bg-brand-secondary mb-6"></div>
+                            <h2 className="text-4xl md:text-5xl font-black text-center text-brand-dark dark:text-white font-heading">{t.app.featuredListings}</h2>
+                            <p className="mt-4 text-slate-500 dark:text-slate-400 font-light text-center max-w-2xl text-lg">Curated selections that represent the pinnacle of luxury, comfort, and value across the continent.</p>
+                        </div>
+                        <PropertyList 
+                        properties={featuredProperties}
+                        currentUser={currentUser}
+                        onSaveToggle={handleSaveToggle}
+                        savedPropertyIds={savedPropertyIds}
+                        onOpenCalculator={handleOpenCalculator}
+                        onOpenTourModal={handleOpenTourModal}
+                        onFindSimilar={handleFindSimilar}
+                        onOpenDetailModal={handleOpenDetailModal}
+                        onToggleCompare={handleToggleCompare}
+                        onOpenVRTour={handleOpenVRTour}
+                        compareList={compareList}
+                        onEdit={handleEditProperty}
+                        onDelete={handleDeleteProperty}
+                        isLoading={isLoadingProperties}
+                        enquiryCounts={computedEnquiryCounts}
+                        averageEnquiryCount={averageEnquiryCount}
+                        />
+                    </div>
+                    </section>
+                  )}
 
                   <section id="all-listings" className="py-16 md:py-24 bg-slate-50 dark:bg-slate-950">
                   <div className="w-full px-4 sm:px-6 lg:px-10">
@@ -2683,23 +2716,25 @@ const App: React.FC = () => {
         </div>
       )}
       {isSuperAdminLoggedIn && (
-        <SuperAdminDashboard
-          onClose={() => setIsSuperAdminLoggedIn(false)}
-          allProperties={allProperties}
-          publishedStays={publishedStayProfiles}
-          tourRequests={tourRequests}
-          messages={messages}
-          currentUser={currentUser}
-          onUpdateProperty={async (updated) => {
-            await upsertPublishedProperty(updated);
-            setAllProperties(prev => prev.map(p => p.id === updated.id ? updated : p));
-          }}
-          onDeleteProperty={handleDeleteProperty}
-          onNavigatePublicPage={(target) => {
-            setIsSuperAdminLoggedIn(false);
-            scrollToSection(target as Page);
-          }}
-        />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <SuperAdminDashboard
+            onClose={() => setIsSuperAdminLoggedIn(false)}
+            allProperties={allProperties}
+            publishedStays={publishedStayProfiles}
+            tourRequests={tourRequests}
+            messages={messages}
+            currentUser={currentUser}
+            onUpdateProperty={async (updated) => {
+              await upsertPublishedProperty(updated);
+              setAllProperties(prev => prev.map(p => p.id === updated.id ? updated : p));
+            }}
+            onDeleteProperty={handleDeleteProperty}
+            onNavigatePublicPage={(target) => {
+              setIsSuperAdminLoggedIn(false);
+              scrollToSection(target as Page);
+            }}
+          />
+        </Suspense>
       )}
 
       {settings.announcementBanner.enabled && !isSuperAdminLoggedIn && page !== 'auth' && !settings.maintenanceMode && (
@@ -2793,7 +2828,9 @@ const App: React.FC = () => {
             onOpenSuperAdmin={() => setIsSuperAdminLoggedIn(true)}
           />
           <main className="flex-grow">
-            {renderPage()}
+            <Suspense fallback={<RouteLoadingFallback />}>
+              {renderPage()}
+            </Suspense>
           </main>
           {page !== 'auth' && !['dashboard', 'seeker-dashboard', 'agent-platform', 'investor-platform'].includes(page) && (
             <Footer 
@@ -2871,7 +2908,11 @@ const App: React.FC = () => {
       )}
       {inquiryForResponse && <AIResponseModal isOpen={isAIResponseModalOpen} onClose={() => setIsAIResponseModalOpen(false)} tourRequest={inquiryForResponse} />}
       <AgentContactModal isOpen={isAgentContactModalOpen} onClose={() => setIsAgentContactModalOpen(false)} mode={agentContactMode} agentName={agentContactName} />
-      <VRTourModal isOpen={isVRTourOpen} onClose={() => setIsVRTourOpen(false)} url={vrTourUrl} property={vrTourProperty} />
+      {isVRTourOpen && (
+        <Suspense fallback={null}>
+          <VRTourModal isOpen={isVRTourOpen} onClose={() => setIsVRTourOpen(false)} url={vrTourUrl} property={vrTourProperty} />
+        </Suspense>
+      )}
       {selectedProperty && <MessageModal isOpen={isMessageModalOpen} onClose={() => setIsMessageModalOpen(false)} property={selectedProperty} onSend={handleSendMessage} />}
       {agentForReview && <AgentReviewModal isOpen={isReviewModalOpen} onClose={() => setIsReviewModalOpen(false)} agentName={agentForReview.name} onSubmit={handleSubmitReview} />}
       {aiImprovementProperty && <AIImprovementModal isOpen={isAIImprovementModalOpen} onClose={() => setIsAIImprovementModalOpen(false)} property={aiImprovementProperty} />}

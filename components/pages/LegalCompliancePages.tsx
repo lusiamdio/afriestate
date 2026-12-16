@@ -328,11 +328,15 @@ const BrandedComplianceShell: React.FC<{
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const accessToken = sessionData?.session?.access_token;
+      if (!accessToken) {
+        addToast('Please sign in first so your statutory compliance request can be authenticated and tracked.', 'error');
+        return;
+      }
       const response = await fetch('/api/compliance/requests', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({
           requesterEmail: cleanEmail,

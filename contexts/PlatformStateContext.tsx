@@ -1,7 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from '../types';
 import { sanitizeText } from '../lib/security';
-import { supabase } from '../lib/supabase';
+import { fetchJsonStrict } from '../lib/http';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
 export interface SharedJourneyState {
   destinationCity: string;
@@ -296,7 +297,7 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
       setSavedStayIds(resolvedStays);
     }
 
-    if (!currentUser?.id) return;
+    if (!currentUser?.id || !isSupabaseConfigured) return;
 
     let active = true;
 
@@ -440,6 +441,15 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
     (
       booking: Omit<PlatformBookingRecord, 'id' | 'createdAt'> & { id?: string; createdAt?: string }
     ) => {
+      const initialStatus: PlatformBookingRecord['status'] =
+        booking.status === 'Cancelled'
+          ? 'Cancelled'
+          : booking.category === 'lease-inquiry'
+          ? 'Pending'
+          : currentUser?.id
+          ? booking.status
+          : 'Pending';
+
       const entry: PlatformBookingRecord = {
         id: booking.id || `pb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         createdAt: booking.createdAt || new Date().toISOString(),
@@ -451,7 +461,7 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
         startDate: sanitizeText(booking.startDate, 40),
         endDate: booking.endDate ? sanitizeText(booking.endDate, 40) : undefined,
         amountZar: Number.isFinite(booking.amountZar) ? Math.max(0, Math.round(booking.amountZar)) : 0,
-        status: booking.status,
+        status: initialStatus,
         customerName: sanitizeText(booking.customerName, 120),
         customerEmail: sanitizeText(booking.customerEmail, 120).toLowerCase(),
         targetPage: booking.targetPage,
@@ -463,46 +473,64 @@ export const PlatformStateProvider: React.FC<{ children: React.ReactNode }> = ({
       setUnifiedBookings(next);
       writeStorageJson(`${BOOKINGS_STORAGE_PREFIX}${userScope}`, next);
 
-      const resolvedEmail = entry.customerEmail || currentUser?.email?.toLowerCase() || '';
-      if (resolvedEmail.length >= 3) {
-        Promise.resolve(
-          supabase.from('platform_bookings').insert({
-            user_id: currentUser?.id || null,
-            username: currentUser?.username || resolvedEmail,
-            category: entry.category,
-            reference: entry.reference,
-            title: entry.title,
-            subtitle: entry.subtitle,
-            city: entry.city,
-            start_date: entry.startDate,
-            end_date: entry.endDate || null,
-            amount_zar: entry.amountZar,
-            status: entry.status,
-            customer_name: entry.customerName,
-            customer_email: resolvedEmail,
-            target_page: entry.targetPage,
+      if (currentUser?.id) {
+        fetchJsonStrict<{
+          ok: boolean;
+          booking?: {
+            reference: string;
+            status: PlatformBookingRecord['status'];
+            amountZar: number;
+          };
+        }>('/api/bookings/platform', {
+          method: 'POST',
+          body: JSON.stringify(entry),
+        })
+          .then((res) => {
+            if (res?.booking) {
+              const synced = unifiedBookingsRef.current.map((b) =>
+                b.reference === res.booking!.reference
+                  ? { ...b, status: res.booking!.status, amountZar: res.booking!.amountZar }
+                  : b
+              );
+              unifiedBookingsRef.current = synced;
+              setUnifiedBookings(synced);
+              writeStorageJson(`${BOOKINGS_STORAGE_PREFIX}${userScope}`, synced);
+            }
           })
-        ).catch(() => undefined);
+          .catch(() => undefined);
       }
     },
-    [userScope, currentUser?.id, currentUser?.username, currentUser?.email]
+    [userScope, currentUser?.id]
   );
 
   const updatePlatformBookingStatus = useCallback(
     (reference: string, status: PlatformBookingRecord['status']) => {
-      const next = unifiedBookingsRef.current.map((b) =>
+      if (status !== 'Cancelled' && !currentUser?.isSuperAdmin) {
+        return;
+      }
+      const prevBookings = unifiedBookingsRef.current;
+      const next = prevBookings.map((b) =>
         b.reference === reference ? { ...b, status } : b
       );
       unifiedBookingsRef.current = next;
       setUnifiedBookings(next);
       writeStorageJson(`${BOOKINGS_STORAGE_PREFIX}${userScope}`, next);
+
       if (currentUser?.id) {
-        Promise.resolve(
-          supabase.from('platform_bookings').update({ status }).eq('reference', reference)
-        ).catch(() => undefined);
+        fetchJsonStrict<{ ok: boolean; status: PlatformBookingRecord['status'] }>(
+          `/api/bookings/platform/${encodeURIComponent(reference)}/status`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ status }),
+          }
+        ).catch(() => {
+          unifiedBookingsRef.current = prevBookings;
+          setUnifiedBookings(prevBookings);
+          writeStorageJson(`${BOOKINGS_STORAGE_PREFIX}${userScope}`, prevBookings);
+        });
       }
     },
-    [userScope, currentUser?.id]
+    [userScope, currentUser?.id, currentUser?.isSuperAdmin]
   );
 
   const toggleSavedStay = useCallback(

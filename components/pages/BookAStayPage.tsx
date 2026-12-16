@@ -24,8 +24,7 @@ import {
 import { HeartIcon as HeartSolidIcon, StarIcon as StarSolidIcon } from '@heroicons/react/24/solid';
 import StayDetailsPage from './StayDetailsPage';
 import {
-  FLAGSHIP_AFRICAN_GRAND_HOTEL,
-  STAY_CATALOG_PROPERTIES,
+  createDefaultStayProfileTemplate,
   type StayPropertyProfile,
   type StayTermMode,
   type UserIntentType,
@@ -195,8 +194,7 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
         p.verificationDetails?.titleDeedNumber ||
         generateListingSignature(p.id, p.agent?.name || 'afriestate', basePrice);
 
-      return {
-        ...FLAGSHIP_AFRICAN_GRAND_HOTEL,
+      return createDefaultStayProfileTemplate({
         id: String(p.id),
         name: cleanTitle,
         subtitle: `${p.propertyType} · Ref ${verificationSig}`,
@@ -214,22 +212,24 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
         monthlyFromZar,
         locationLabel: `${cleanCity}, ${cleanCountry}`,
         overviewShort: sanitizeText(p.description, 260),
-        heroImages: [
-          {
-            url: sanitizeSafeUrl(p.images?.[0], '/images/841376502.webp'),
-            category: 'Exterior',
-            caption: cleanTitle,
-            specs: `${p.details?.beds || 2} Bedrooms · ${verificationSig}`,
-            aiTags: ['Verified', isMonthlyRental ? 'Long-Term Ready' : 'Stay Ready'],
-          },
-          ...FLAGSHIP_AFRICAN_GRAND_HOTEL.heroImages.slice(1),
-        ],
+        heroImages: (p.images && p.images.length > 0 ? p.images : ['/images/841376502.webp']).map((url, idx) => ({
+          url: sanitizeSafeUrl(url, '/images/841376502.webp'),
+          category: 'Exterior' as const,
+          caption: idx === 0 ? cleanTitle : `${cleanTitle} View ${idx + 1}`,
+          specs: `${p.details?.beds || 2} Bedrooms · ${verificationSig}`,
+          aiTags: ['Verified', isMonthlyRental ? 'Long-Term Ready' : 'Stay Ready'],
+        })),
         specs: {
-          ...FLAGSHIP_AFRICAN_GRAND_HOTEL.specs,
           rooms: Math.max(1, p.guests || p.details?.beds || 4),
+          floors: 1,
+          opened: 2024,
+          lastRenovated: 2025,
+          languages: 'English',
+          checkIn: '14:00',
+          checkOut: '11:00',
         },
         investmentEligible: Boolean(p.targetReturn || p.rentalYield),
-      };
+      });
     });
 
     const seen = new Map<string, StayPropertyProfile>();
@@ -238,12 +238,11 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
       if (!seen.has(key)) seen.set(key, item);
     };
 
-    // Prioritize newly published live stays & mapped published properties first
+    // Prioritize newly published live stays & mapped published properties
     mergedUserStays.forEach(pushIfNew);
     mappedFromProperties
       .filter((m) => m.id.startsWith('hotel_') || m.id.startsWith('stay_') || m.id.startsWith('prop_') || properties.some((p) => p.id === m.id && p.dateListed > Date.now() - 1000 * 60 * 60 * 24 * 30))
       .forEach(pushIfNew);
-    STAY_CATALOG_PROPERTIES.forEach(pushIfNew);
     mappedFromProperties.forEach(pushIfNew);
 
     const disabledCountries = new Set(
@@ -320,10 +319,15 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
     setAiInput('');
     setAiLoading(true);
     try {
+      const liveStayNames = catalogList.slice(0, 4).map((s) => `${s.name} (${s.locationLabel})`).join(', ');
       const ai = new GoogleGenAI();
       const res = await ai.models.generateContent({
         model: settings.securityPolicies.aiModel || 'gemini-4-hydrogen',
-        contents: `You are AfriEstate Stays Concierge. User is looking for a ${termMode} stay (${userIntent}). Question: "${q}". Recommend between The African Grand Hotel (Cape Town beachfront, R2,450/night or R48,500/mo), Nyarutarama Ridge (Kigali extended stays, R34,200/mo), Sandton Meridian (Johannesburg CBD, R32,500/mo), or Serengeti Horizon Luxury Lodge (Tanzania, R4,950/night) in 2 concise sentences.`,
+        contents: `You are AfriEstate Stays Concierge. User is looking for a ${termMode} stay (${userIntent}). Question: "${q}". ${
+          liveStayNames
+            ? `Available live stays: ${liveStayNames}. Recommend the best fit in 2 concise sentences.`
+            : 'There are currently no live stays published; give 2 concise sentences of practical African stay booking guidance.'
+        }`,
       });
       if (res.text && res.text.trim().length > 10) {
         setAiMessages((prev) => [...prev, { role: 'assistant', text: res.text.trim() }]);
@@ -331,10 +335,12 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
       }
       throw new Error('empty');
     } catch {
-      const fallback =
-        termMode === 'long-term'
-          ? 'For 30+ night extended stays, Nyarutarama Ridge (Kigali, from R34,200/mo) and Sandton Meridian (Johannesburg, from R32,500/mo) include full kitchens, solar backup, and 300 Mbps fibre.'
-          : 'For flagship short-term hospitality, The African Grand Hotel in Camps Bay (from R2,450/night, 9.4 Exceptional) offers direct beach access, Ubuntu dining, and verified cancellation flexibility.';
+      const topStay = catalogList[0];
+      const fallback = topStay
+        ? `${topStay.name} in ${topStay.locationLabel} is currently available for ${
+            termMode === 'long-term' ? 'extended monthly stays' : 'short-term stays'
+          }. Click Inspect & Reserve on any card below to check room availability.`
+        : 'No verified stays are currently published in the live catalog. Publish a hotel or short-stay property to see live availability and instant booking options.';
       setAiMessages((prev) => [...prev, { role: 'assistant', text: fallback }]);
     } finally {
       setAiLoading(false);
@@ -723,90 +729,95 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
           </section>
         )}
 
-        {/* Flagship Spotlight: The African Grand Hotel */}
-        <section className="rounded-3xl bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-800 overflow-hidden grid grid-cols-1 lg:grid-cols-12 shadow-sm">
-          <div className="lg:col-span-5 relative min-h-[240px] lg:min-h-[300px]">
-            <img
-              src={FLAGSHIP_AFRICAN_GRAND_HOTEL.heroImages[0].url}
-              alt={FLAGSHIP_AFRICAN_GRAND_HOTEL.name}
-              referrerPolicy="no-referrer"
-              onError={(e) => {
-                if (!e.currentTarget.dataset.fb) {
-                  e.currentTarget.dataset.fb = '1';
-                  e.currentTarget.src = '/images/841376502.webp';
-                }
-              }}
-              className="w-full h-full object-cover"
-            />
-            <div className="absolute top-4 left-4 flex items-center gap-2">
-              <span className="px-3 py-1.5 rounded-xl bg-[#123B2A] text-white text-xs font-bold">
-                9.4 Exceptional · 1,284 Reviews
-              </span>
-            </div>
-          </div>
-
-          <div className="lg:col-span-7 p-6 sm:p-8 flex flex-col justify-between gap-5">
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-[#C99A3D] uppercase tracking-wider">
-                <span>Flagship Property Spotlight</span>
-                <span className="text-[#E4E1D9]">·</span>
-                <span className="inline-flex items-center gap-1 text-[#123B2A] dark:text-emerald-400">
-                  <CheckBadgeIcon className="w-4 h-4 text-[#C99A3D]" />
-                  AfriEstate Verified
-                </span>
-              </div>
-              <h2 className="font-heading text-2xl sm:text-4xl font-bold text-[#151515] dark:text-white">
-                {FLAGSHIP_AFRICAN_GRAND_HOTEL.name}
-              </h2>
-              <p className="text-xs sm:text-sm font-medium text-[#6B6B6B] dark:text-slate-300 flex items-center gap-1.5">
-                <MapPinIcon className="w-4 h-4 text-[#123B2A] dark:text-[#C99A3D]" />
-                {FLAGSHIP_AFRICAN_GRAND_HOTEL.locationLabel}
-              </p>
-              <p className="text-sm text-[#6B6B6B] dark:text-slate-300 leading-relaxed">
-                {FLAGSHIP_AFRICAN_GRAND_HOTEL.overviewShort}
-              </p>
-
-              <div className="grid grid-cols-3 gap-3 pt-2 text-xs">
-                <div className="p-3 rounded-xl bg-[#F8F7F3] dark:bg-slate-800">
-                  <p className="text-[#6B6B6B] dark:text-slate-400">Nightly Rate</p>
-                  <p className="font-mono font-bold text-sm text-[#123B2A] dark:text-white mt-0.5">
-                    From R{FLAGSHIP_AFRICAN_GRAND_HOTEL.nightlyFromZar.toLocaleString()}
-                  </p>
-                </div>
-                <div className="p-3 rounded-xl bg-[#F8F7F3] dark:bg-slate-800">
-                  <p className="text-[#6B6B6B] dark:text-slate-400">Monthly Residency</p>
-                  <p className="font-mono font-bold text-sm text-[#123B2A] dark:text-white mt-0.5">
-                    From R{FLAGSHIP_AFRICAN_GRAND_HOTEL.monthlyFromZar.toLocaleString()}
-                  </p>
-                </div>
-                <div className="p-3 rounded-xl bg-[#F8F7F3] dark:bg-slate-800">
-                  <p className="text-[#6B6B6B] dark:text-slate-400">Est. Gross Yield</p>
-                  <p className="font-mono font-bold text-sm text-[#C99A3D] mt-0.5">
-                    {FLAGSHIP_AFRICAN_GRAND_HOTEL.investmentData?.grossYield}
-                  </p>
+        {/* Live Spotlight (only rendered when published stay inventory exists) */}
+        {catalogList.length > 0 && (() => {
+          const spotlight = catalogList[0];
+          return (
+            <section className="rounded-3xl bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-800 overflow-hidden grid grid-cols-1 lg:grid-cols-12 shadow-sm">
+              <div className="lg:col-span-5 relative min-h-[240px] lg:min-h-[300px]">
+                <img
+                  src={spotlight.heroImages[0]?.url || '/images/841376502.webp'}
+                  alt={spotlight.name}
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    if (!e.currentTarget.dataset.fb) {
+                      e.currentTarget.dataset.fb = '1';
+                      e.currentTarget.src = '/images/841376502.webp';
+                    }
+                  }}
+                  className="w-full h-full object-cover"
+                />
+                <div className="absolute top-4 left-4 flex items-center gap-2">
+                  <span className="px-3 py-1.5 rounded-xl bg-[#123B2A] text-white text-xs font-bold">
+                    {spotlight.scoreLabel || 'Verified Stay'}
+                  </span>
                 </div>
               </div>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => setSelectedStay(FLAGSHIP_AFRICAN_GRAND_HOTEL)}
-                className="inline-flex items-center gap-2 px-6 py-3.5 rounded-xl bg-[#123B2A] hover:bg-[#0d2a1e] text-white text-xs sm:text-sm font-bold"
-              >
-                <span>Explore Full Property &amp; Book</span>
-                <ArrowRightIcon className="w-4 h-4 text-[#C99A3D]" />
-              </button>
-              <button
-                type="button"
-                onClick={() => toggleSave(FLAGSHIP_AFRICAN_GRAND_HOTEL.id, FLAGSHIP_AFRICAN_GRAND_HOTEL.name)}
-                className="px-4 py-3.5 rounded-xl border border-[#E4E1D9] dark:border-slate-700 text-xs font-bold hover:border-[#123B2A]"
-              >
-                {savedIds.includes(FLAGSHIP_AFRICAN_GRAND_HOTEL.id) ? 'Saved in Shortlist' : 'Save Property'}
-              </button>
-            </div>
-          </div>
-        </section>
+              <div className="lg:col-span-7 p-6 sm:p-8 flex flex-col justify-between gap-5">
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-[#C99A3D] uppercase tracking-wider">
+                    <span>Featured Verified Stay</span>
+                    <span className="text-[#E4E1D9]">·</span>
+                    <span className="inline-flex items-center gap-1 text-[#123B2A] dark:text-emerald-400">
+                      <CheckBadgeIcon className="w-4 h-4 text-[#C99A3D]" />
+                      AfriEstate Verified
+                    </span>
+                  </div>
+                  <h2 className="font-heading text-2xl sm:text-4xl font-bold text-[#151515] dark:text-white">
+                    {spotlight.name}
+                  </h2>
+                  <p className="text-xs sm:text-sm font-medium text-[#6B6B6B] dark:text-slate-300 flex items-center gap-1.5">
+                    <MapPinIcon className="w-4 h-4 text-[#123B2A] dark:text-[#C99A3D]" />
+                    {spotlight.locationLabel}
+                  </p>
+                  <p className="text-sm text-[#6B6B6B] dark:text-slate-300 leading-relaxed">
+                    {spotlight.overviewShort}
+                  </p>
+
+                  <div className="grid grid-cols-3 gap-3 pt-2 text-xs">
+                    <div className="p-3 rounded-xl bg-[#F8F7F3] dark:bg-slate-800">
+                      <p className="text-[#6B6B6B] dark:text-slate-400">Nightly Rate</p>
+                      <p className="font-mono font-bold text-sm text-[#123B2A] dark:text-white mt-0.5">
+                        From R{spotlight.nightlyFromZar.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#F8F7F3] dark:bg-slate-800">
+                      <p className="text-[#6B6B6B] dark:text-slate-400">Monthly Residency</p>
+                      <p className="font-mono font-bold text-sm text-[#123B2A] dark:text-white mt-0.5">
+                        From R{spotlight.monthlyFromZar.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#F8F7F3] dark:bg-slate-800">
+                      <p className="text-[#6B6B6B] dark:text-slate-400">Rooms</p>
+                      <p className="font-mono font-bold text-sm text-[#C99A3D] mt-0.5">
+                        {spotlight.specs.rooms}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStay(spotlight)}
+                    className="inline-flex items-center gap-2 px-6 py-3.5 rounded-xl bg-[#123B2A] hover:bg-[#0d2a1e] text-white text-xs sm:text-sm font-bold"
+                  >
+                    <span>Explore Full Property &amp; Book</span>
+                    <ArrowRightIcon className="w-4 h-4 text-[#C99A3D]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleSave(spotlight.id, spotlight.name)}
+                    className="px-4 py-3.5 rounded-xl border border-[#E4E1D9] dark:border-slate-700 text-xs font-bold hover:border-[#123B2A]"
+                  >
+                    {savedIds.includes(spotlight.id) ? 'Saved in Shortlist' : 'Save Property'}
+                  </button>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {/* Stay Category Selector & Quick Filters */}
         <section id="stay-catalog" className="space-y-6 scroll-mt-20">
@@ -896,22 +907,28 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
           {/* Stay Property Grid */}
           {filteredStays.length === 0 ? (
             <div className="rounded-2xl bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-800 p-12 text-center space-y-3">
-              <p className="font-heading text-2xl font-bold">No stays match your active filters</p>
-              <p className="text-xs sm:text-sm text-[#6B6B6B] dark:text-slate-400">
-                Try clearing the search city or switching back to All Stays.
+              <p className="font-heading text-2xl font-bold">
+                {catalogList.length === 0 ? 'No stays published yet' : 'No stays match your active filters'}
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedCategory('All');
-                  setSearchCity('');
-                  setSavedOnly(false);
-                  setUserIntent('Traveler');
-                }}
-                className="px-5 py-2.5 rounded-xl bg-[#123B2A] text-white text-xs font-bold"
-              >
-                Reset Stay Filters
-              </button>
+              <p className="text-xs sm:text-sm text-[#6B6B6B] dark:text-slate-400">
+                {catalogList.length === 0
+                  ? 'Live hotel and short-stay listings will appear here once published by hosts.'
+                  : 'Try clearing the search city or switching back to All Stays.'}
+              </p>
+              {catalogList.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedCategory('All');
+                    setSearchCity('');
+                    setSavedOnly(false);
+                    setUserIntent('Traveler');
+                  }}
+                  className="px-5 py-2.5 rounded-xl bg-[#123B2A] text-white text-xs font-bold"
+                >
+                  Reset Stay Filters
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
@@ -1120,7 +1137,13 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => setSelectedStay(FLAGSHIP_AFRICAN_GRAND_HOTEL)}
+          onClick={() => {
+            if (catalogList.length > 0) {
+              setSelectedStay(catalogList[0]);
+            } else {
+              document.getElementById('stay-catalog')?.scrollIntoView({ behavior: 'smooth' });
+            }
+          }}
           className="flex flex-col items-center gap-0.5 hover:text-[#123B2A]"
         >
           <CalendarDaysIcon className="w-4 h-4" />

@@ -101,124 +101,6 @@ const carRentals = [
   },
 ];
 
-const featuredFleet = [
-  {
-    make: 'Range Rover',
-    model: 'Autobiography D350',
-    image: '/images/luxury_suv_fleet.jpg',
-    rating: '5.0',
-    reviews: '1,245',
-    specs: ['Automatic AWD', '5 Passengers', 'Hybrid Diesel', 'Unlimited Mileage', 'Airport Chauffeur'],
-    price: 'R 2,450',
-    category: 'SUV',
-  },
-  {
-    make: 'Mercedes-Benz',
-    model: 'S-Class Executive',
-    image: '/images/executive_sedan_fleet.jpg',
-    rating: '4.9',
-    reviews: '982',
-    specs: ['9G-Tronic Auto', '4 Passengers', 'Twin-Turbo', 'Priority Concierge', 'City Delivery'],
-    price: 'R 2,150',
-    category: 'Luxury',
-  },
-  {
-    make: 'BMW',
-    model: 'X5 xDrive40i',
-    image: '/images/2a47542b078d54560485a1e72a5373aa9c3a4a48-800x535.avif',
-    rating: '4.9',
-    reviews: '850',
-    specs: ['Steptronic Auto', '5 Passengers', 'Air Suspension', 'Unlimited Mileage', '24/7 Roadside'],
-    price: 'R 1,850',
-    category: 'SUV',
-  },
-  {
-    make: 'Audi',
-    model: 'A6 Executive Sedan',
-    image: '/images/executive_sedan_fleet.jpg',
-    rating: '4.8',
-    reviews: '610',
-    specs: ['S-Tronic Auto', '5 Passengers', 'Mild Hybrid', 'No Hidden Fees', 'Instant Pickup'],
-    price: 'R 1,450',
-    category: 'Executive',
-  },
-];
-
-const featuredVehiclesForSale = [
-  {
-    make: 'Land Rover',
-    model: 'Range Rover Sport P400 Dynamic SE',
-    image: '/images/luxury_suv_fleet.jpg',
-    rating: '5.0',
-    reviews: '38',
-    specs: ['2024 Model', '18,400 km', 'Hybrid Petrol', 'Certified Pre-Owned', 'Full Service History'],
-    price: 'R 1,985,000',
-    numericPrice: 1985000,
-    mileage: '18,400 km',
-    condition: 'Certified Pre-Owned',
-    fuelType: 'Hybrid Petrol',
-    year: '2024',
-    city: 'Cape Town',
-    address: 'V&A Waterfront Luxury Auto Gallery, Cape Town',
-    businessName: 'Atlantic Sovereign Motors',
-    category: 'SUV',
-  },
-  {
-    make: 'Mercedes-Benz',
-    model: 'E300 AMG Line Executive',
-    image: '/images/executive_sedan_fleet.jpg',
-    rating: '4.9',
-    reviews: '24',
-    specs: ['2025 Model', '6,200 km', 'Petrol', 'Demo Model', 'Motorplan Active'],
-    price: 'R 1,340,000',
-    numericPrice: 1340000,
-    mileage: '6,200 km',
-    condition: 'Demo Model',
-    fuelType: 'Petrol',
-    year: '2025',
-    city: 'Johannesburg',
-    address: 'Rivonia Boulevard Showroom, Sandton',
-    businessName: 'Sandton Prestige Auto',
-    category: 'Executive',
-  },
-  {
-    make: 'BMW',
-    model: 'X5 xDrive30d M Sport',
-    image: '/images/2a47542b078d54560485a1e72a5373aa9c3a4a48-800x535.avif',
-    rating: '4.9',
-    reviews: '41',
-    specs: ['2023 Model', '32,500 km', 'Diesel', 'Certified Pre-Owned', 'Finance Ready'],
-    price: 'R 1,495,000',
-    numericPrice: 1495000,
-    mileage: '32,500 km',
-    condition: 'Certified Pre-Owned',
-    fuelType: 'Diesel',
-    year: '2023',
-    city: 'Johannesburg',
-    address: 'Melrose Arch Flagship Showroom, Johannesburg',
-    businessName: 'Gauteng Executive Fleet Sales',
-    category: 'SUV',
-  },
-  {
-    make: 'Audi',
-    model: 'A5 Sportback 40 TFSI S Line',
-    image: '/images/executive_sedan_fleet.jpg',
-    rating: '4.8',
-    reviews: '19',
-    specs: ['2024 Model', '14,800 km', 'Petrol', 'Certified Pre-Owned', 'Roadworthy Included'],
-    price: 'R 895,000',
-    numericPrice: 895000,
-    mileage: '14,800 km',
-    condition: 'Certified Pre-Owned',
-    fuelType: 'Petrol',
-    year: '2024',
-    city: 'Cape Town',
-    address: 'Century City Mobility Boulevard, Cape Town',
-    businessName: 'Cape Peninsula Auto Exchange',
-    category: 'Luxury',
-  },
-];
-
 interface RentACarPageProps {
   properties?: Property[];
   onListFleet?: (mode?: 'hire' | 'sale') => void;
@@ -288,7 +170,7 @@ const RentACarPage: React.FC<RentACarPageProps> = ({ properties = [], onListFlee
   });
 
   const baseVehicles = useMemo<FleetVehicleCard[]>(() => {
-    const publishedCars: FleetVehicleCard[] = properties.map((p, idx) => {
+    return properties.map((p) => {
       const parts = sanitizeText(p.title, 120).split(' ');
       const isSale = p.listingType === ListingType.SALE;
       const numericPrice = Number(p.price) || (isSale ? 850000 : 950);
@@ -307,7 +189,7 @@ const RentACarPage: React.FC<RentACarPageProps> = ({ properties = [], onListFlee
         id: String(p.id),
         make: parts[0] || 'Executive',
         model: parts.slice(1).join(' ') || sanitizeText(p.title, 80),
-        image: sanitizeSafeUrl(p.images?.[0], featuredFleet[idx % featuredFleet.length].image),
+        image: sanitizeSafeUrl(p.images?.[0], '/images/luxury_suv_fleet.jpg'),
         rating: String(p.agent?.rating || 4.9),
         reviews: String(p.agent?.reviewCount || 12),
         specs:
@@ -343,55 +225,6 @@ const RentACarPage: React.FC<RentACarPageProps> = ({ properties = [], onListFlee
         isUserPublished: true,
       };
     });
-
-    const curatedHire: FleetVehicleCard[] = featuredFleet.map((f, idx) => ({
-      id: `curated_car_${idx}`,
-      make: f.make,
-      model: f.model,
-      image: f.image,
-      rating: f.rating,
-      reviews: f.reviews,
-      specs: f.specs,
-      price: f.price,
-      numericPrice: parseDailyRateZar(f.price),
-      listingMode: 'hire',
-      category: f.category,
-      city: idx % 2 === 0 ? 'Cape Town' : 'Johannesburg',
-      pickupAddress: idx % 2 === 0 ? 'Cape Town International Terminal Desk' : 'Sandton & OR Tambo VIP Terminal',
-      businessName: 'AfriEstate Mobility Desk',
-      phone: '+27 21 555 0100',
-      description: 'Late-model executive chassis inspected before key release with 24/7 roadside coverage.',
-      verificationHash: generateListingSignature(`curated_car_${idx}`, f.make, 2000),
-      isUserPublished: false,
-    }));
-
-    const curatedSale: FleetVehicleCard[] = featuredVehiclesForSale.map((f, idx) => ({
-      id: `curated_sale_car_${idx}`,
-      make: f.make,
-      model: f.model,
-      image: f.image,
-      rating: f.rating,
-      reviews: f.reviews,
-      specs: f.specs,
-      price: f.price,
-      numericPrice: f.numericPrice,
-      listingMode: 'sale',
-      mileage: f.mileage,
-      condition: f.condition,
-      fuelType: f.fuelType,
-      year: f.year,
-      financingAvailable: true,
-      category: f.category,
-      city: f.city,
-      pickupAddress: f.address,
-      businessName: f.businessName,
-      phone: '+27 21 555 0195',
-      description: `${f.year} ${f.make} ${f.model} (${f.mileage}) available for scheduled showroom inspection, bank finance, or cash settlement.`,
-      verificationHash: generateListingSignature(`curated_sale_car_${idx}`, f.make, f.numericPrice),
-      isUserPublished: false,
-    }));
-
-    return [...publishedCars, ...curatedHire, ...curatedSale];
   }, [properties]);
 
   const displayedVehicles = useMemo(() => {
@@ -458,7 +291,7 @@ const RentACarPage: React.FC<RentACarPageProps> = ({ properties = [], onListFlee
       startDate: pickupDate,
       endDate: returnDate,
       amountZar: receipt.amount,
-      status: 'Confirmed',
+      status: receipt.status === 'Settled' ? 'Confirmed' : 'Pending',
       customerName: cleanName || currentUser?.fullName || 'Guest Driver',
       customerEmail: cleanEmail || currentUser?.email || '',
       targetPage: 'rent-a-car',
@@ -477,7 +310,7 @@ const RentACarPage: React.FC<RentACarPageProps> = ({ properties = [], onListFlee
           username,
           date: pickupDate,
           time: '10:00',
-          status: 'Confirmed',
+          status: receipt.status === 'Settled' ? 'Confirmed' : 'Pending',
           timestamp: Date.now(),
         });
       } catch {
@@ -961,106 +794,143 @@ const RentACarPage: React.FC<RentACarPageProps> = ({ properties = [], onListFlee
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {displayedVehicles.map((vehicle) => {
-              const isForSale = vehicle.listingMode === 'sale';
-              return (
-                <div
-                  key={vehicle.id}
-                  className="bg-white dark:bg-slate-900 rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 transition-colors group flex flex-col"
-                >
-                  <div className="h-36 overflow-hidden relative bg-slate-100 dark:bg-slate-800">
-                    <img
-                      src={vehicle.image}
-                      alt={`${vehicle.make} ${vehicle.model}`}
-                      onError={(e) => {
-                        if (!e.currentTarget.dataset.fb) {
-                          e.currentTarget.dataset.fb = '1';
-                          e.currentTarget.src = '/images/luxury_suv_fleet.jpg';
-                        }
-                      }}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                      referrerPolicy="no-referrer"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
-                    <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
-                      <span
-                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider inline-flex items-center gap-1 ${
-                          isForSale
-                            ? 'bg-[#C9A35D] text-[#0B1F1A]'
-                            : 'bg-[#0B1F1A]/90 text-[#C9A35D]'
-                        }`}
+          {displayedVehicles.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-12 text-center space-y-3">
+              <p className="font-heading text-2xl font-semibold text-slate-900 dark:text-white">
+                {baseVehicles.length === 0 ? 'No live vehicles listed yet' : 'No vehicles match your active filters'}
+              </p>
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                {baseVehicles.length === 0
+                  ? 'Verified fleet vehicles for hire and sale will appear here once published by transport partners.'
+                  : 'Try resetting your vehicle category, listing mode, or budget filters.'}
+              </p>
+              <div className="flex flex-wrap justify-center gap-3 pt-1">
+                {baseVehicles.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setListingFilter('all');
+                      setActiveCategory('All');
+                      setSaleBudgetMax('all');
+                    }}
+                    className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    Reset Vehicle Filters
+                  </button>
+                )}
+                {onListFleet && (
+                  <button
+                    type="button"
+                    onClick={() => onListFleet('hire')}
+                    className="px-4 py-2 rounded-xl bg-[#0F2D25] hover:bg-[#173f34] text-white text-xs font-semibold"
+                  >
+                    Sell / List Your Car
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {displayedVehicles.map((vehicle) => {
+                const isForSale = vehicle.listingMode === 'sale';
+                return (
+                  <div
+                    key={vehicle.id}
+                    className="bg-white dark:bg-slate-900 rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 transition-colors group flex flex-col"
+                  >
+                    <div className="h-36 overflow-hidden relative bg-slate-100 dark:bg-slate-800">
+                      <img
+                        src={vehicle.image}
+                        alt={`${vehicle.make} ${vehicle.model}`}
+                        onError={(e) => {
+                          if (!e.currentTarget.dataset.fb) {
+                            e.currentTarget.dataset.fb = '1';
+                            e.currentTarget.src = '/images/luxury_suv_fleet.jpg';
+                          }
+                        }}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        referrerPolicy="no-referrer"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
+                      <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider inline-flex items-center gap-1 ${
+                            isForSale
+                              ? 'bg-[#C9A35D] text-[#0B1F1A]'
+                              : 'bg-[#0B1F1A]/90 text-[#C9A35D]'
+                          }`}
+                        >
+                          <CheckBadgeIcon className="w-3 h-3" />
+                          {isForSale ? 'For Sale' : 'For Hire'}
+                          {vehicle.isUserPublished ? ' · Live' : ''}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-white/90 text-slate-900 font-mono text-[10px] font-bold">
+                          {vehicle.city}
+                        </span>
+                      </div>
+                      <span className="absolute bottom-2 left-3 text-[10px] font-semibold uppercase tracking-wider text-white truncate max-w-[90%]">
+                        {vehicle.category} · {vehicle.businessName}
+                      </span>
+                    </div>
+
+                    <div className="p-3.5 flex-1 flex flex-col">
+                      <div className="flex justify-between items-start gap-2">
+                        <div className="min-w-0">
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400 uppercase tracking-widest font-semibold truncate">
+                            {vehicle.make}
+                          </p>
+                          <h3 className="font-heading text-base font-semibold text-slate-900 dark:text-white mt-0.5 line-clamp-1">
+                            {vehicle.model}
+                          </h3>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className="text-base font-bold font-mono tabular-nums text-[#0F2D25] dark:text-emerald-400">
+                            {vehicle.price}
+                          </p>
+                          <p className="text-[10px] text-slate-500">{isForSale ? 'Asking Price' : '/ day'}</p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 mt-1.5 mb-2 text-[11px] text-slate-600 dark:text-slate-300 font-mono tabular-nums">
+                        <span className="inline-flex items-center gap-1 truncate">
+                          {isForSale ? (
+                            <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                              {vehicle.mileage || 'Verified'} · {vehicle.condition || 'Inspected'}
+                            </span>
+                          ) : (
+                            <>
+                              <StarSolidIcon className="w-3 h-3 text-[#C9A35D]" />
+                              <span className="font-semibold text-slate-900 dark:text-white">{vehicle.rating}</span>
+                              <span className="text-slate-400">({vehicle.reviews})</span>
+                            </>
+                          )}
+                        </span>
+                        <span className="text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold truncate">
+                          {vehicle.verificationHash}
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed mb-2 line-clamp-2">
+                        {vehicle.description}
+                      </p>
+
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400 mb-3 line-clamp-1">
+                        {vehicle.specs.slice(0, 3).join(' · ')}
+                      </p>
+
+                      <button
+                        type="button"
+                        onClick={() => openVehicleBookingPage(vehicle)}
+                        className="mt-auto w-full bg-[#0F2D25] text-white font-semibold py-2 rounded-xl hover:bg-[#173f34] transition-colors text-xs"
                       >
-                        <CheckBadgeIcon className="w-3 h-3" />
-                        {isForSale ? 'For Sale' : 'For Hire'}
-                        {vehicle.isUserPublished ? ' · Live' : ''}
-                      </span>
-                      <span className="px-2 py-0.5 rounded-md bg-white/90 text-slate-900 font-mono text-[10px] font-bold">
-                        {vehicle.city}
-                      </span>
+                        {isForSale ? 'Inspect & Make Offer' : 'Book & Settle Online'}
+                      </button>
                     </div>
-                    <span className="absolute bottom-2 left-3 text-[10px] font-semibold uppercase tracking-wider text-white truncate max-w-[90%]">
-                      {vehicle.category} · {vehicle.businessName}
-                    </span>
                   </div>
-
-                  <div className="p-3.5 flex-1 flex flex-col">
-                    <div className="flex justify-between items-start gap-2">
-                      <div className="min-w-0">
-                        <p className="text-[10px] text-slate-500 dark:text-slate-400 uppercase tracking-widest font-semibold truncate">
-                          {vehicle.make}
-                        </p>
-                        <h3 className="font-heading text-base font-semibold text-slate-900 dark:text-white mt-0.5 line-clamp-1">
-                          {vehicle.model}
-                        </h3>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <p className="text-base font-bold font-mono tabular-nums text-[#0F2D25] dark:text-emerald-400">
-                          {vehicle.price}
-                        </p>
-                        <p className="text-[10px] text-slate-500">{isForSale ? 'Asking Price' : '/ day'}</p>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 mt-1.5 mb-2 text-[11px] text-slate-600 dark:text-slate-300 font-mono tabular-nums">
-                      <span className="inline-flex items-center gap-1 truncate">
-                        {isForSale ? (
-                          <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
-                            {vehicle.mileage || 'Verified'} · {vehicle.condition || 'Inspected'}
-                          </span>
-                        ) : (
-                          <>
-                            <StarSolidIcon className="w-3 h-3 text-[#C9A35D]" />
-                            <span className="font-semibold text-slate-900 dark:text-white">{vehicle.rating}</span>
-                            <span className="text-slate-400">({vehicle.reviews})</span>
-                          </>
-                        )}
-                      </span>
-                      <span className="text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold truncate">
-                        {vehicle.verificationHash}
-                      </span>
-                    </div>
-
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed mb-2 line-clamp-2">
-                      {vehicle.description}
-                    </p>
-
-                    <p className="text-[10px] text-slate-500 dark:text-slate-400 mb-3 line-clamp-1">
-                      {vehicle.specs.slice(0, 3).join(' · ')}
-                    </p>
-
-                    <button
-                      type="button"
-                      onClick={() => openVehicleBookingPage(vehicle)}
-                      className="mt-auto w-full bg-[#0F2D25] text-white font-semibold py-2 rounded-xl hover:bg-[#173f34] transition-colors text-xs"
-                    >
-                      {isForSale ? 'Inspect & Make Offer' : 'Book & Settle Online'}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </section>
 

@@ -277,7 +277,8 @@ const ProviderAuthButtons: React.FC<{
         options: {
           emailRedirectTo: window.location.origin,
           data: {
-            role: roleHint,
+            role: 'user',
+            requested_role: roleHint,
             auth_provider: fallbackProvider,
           },
         },
@@ -546,16 +547,14 @@ const AuthPage: React.FC<AuthPageProps> = ({
     }
   };
 
-  const uploadKycDocument = async (userId: string, file: File, docKind: string): Promise<string | undefined> => {
-    try {
-      const safeName = sanitizeText(file.name, 80).replace(/[^a-zA-Z0-9._-]/g, '_');
-      const path = `${userId}/${docKind}_${Date.now()}_${safeName}`;
-      const { error: uploadErr } = await supabase.storage.from('kyc-documents').upload(path, file, { upsert: true });
-      if (uploadErr) return undefined;
-      return path;
-    } catch {
-      return undefined;
+  const uploadKycDocument = async (userId: string, file: File, docKind: string): Promise<string> => {
+    const safeName = sanitizeText(file.name, 80).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const path = `${userId}/${docKind}_${Date.now()}_${safeName}`;
+    const { error: uploadErr } = await supabase.storage.from('kyc-documents').upload(path, file, { upsert: true });
+    if (uploadErr) {
+      throw new Error(uploadErr.message || 'Unable to upload verification document to private KYC storage.');
     }
+    return path;
   };
 
   const handleAgentSignup = async (e: React.FormEvent) => {
@@ -598,7 +597,8 @@ const AuthPage: React.FC<AuthPageProps> = ({
         options: {
           data: {
             full_name: cleanedName,
-            role: 'agent',
+            role: 'user',
+            requested_role: 'agent',
             phone: sanitizeText(phoneCheck.normalized, 40),
             officeAddress: sanitizeText(agentForm.officeAddress, 200),
             businessRegNumber: sanitizeText(agentForm.businessRegNumber, 80),
@@ -614,9 +614,12 @@ const AuthPage: React.FC<AuthPageProps> = ({
       if (data.session && data.user) {
         const docPath = await uploadKycDocument(data.user.id, agentIdDoc, 'agent_license_or_id');
         await createKycVerification(
-          { id: data.user.id, username: cleanedEmail, role: 'agent' },
-          docPath ? `Agent License / ID (${docPath})` : 'Agent License / ID',
-        ).catch(() => undefined);
+          { id: data.user.id, username: cleanedEmail, role: 'user' },
+          {
+            documentType: 'Agent License / ID',
+            idDocumentPath: docPath,
+          },
+        );
       }
       switchView('pendingVerificationAgent');
     } catch (err: any) {
@@ -688,7 +691,8 @@ const AuthPage: React.FC<AuthPageProps> = ({
         options: {
           data: {
             full_name: cleanedName,
-            role: 'investor',
+            role: 'user',
+            requested_role: 'investor',
             phone: sanitizeText(phoneCheck.normalized, 40),
             investment_type: sanitizeText(investorForm.investmentType, 40),
             company_name: sanitizeText(investorForm.companyName, 120),
@@ -704,9 +708,12 @@ const AuthPage: React.FC<AuthPageProps> = ({
       if (data.session && data.user) {
         const docPath = await uploadKycDocument(data.user.id, investorIdDoc, 'investor_proof_of_identity');
         await createKycVerification(
-          { id: data.user.id, username: cleanedEmail, role: 'investor' },
-          docPath ? `Investor Identity (${docPath})` : 'Investor Identity',
-        ).catch(() => undefined);
+          { id: data.user.id, username: cleanedEmail, role: 'user' },
+          {
+            documentType: 'Investor Identity',
+            idDocumentPath: docPath,
+          },
+        );
       }
       switchView('pendingVerificationInvestor');
     } catch (err: any) {

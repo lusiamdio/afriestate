@@ -3,6 +3,7 @@
 // The client never imports @google/genai or handles API keys directly.
 
 import { fetchJsonStrict } from './http';
+import { isSupabaseConfigured, supabase } from './supabase';
 
 export enum Type {
   TYPE_UNSPECIFIED = "TYPE_UNSPECIFIED",
@@ -168,9 +169,19 @@ export class GoogleGenAI {
 
         return {
           sendMessageStream: async ({ message }: { message: string }) => {
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (isSupabaseConfigured) {
+              try {
+                const { data } = await supabase.auth.getSession();
+                const token = data?.session?.access_token;
+                if (token) headers.Authorization = `Bearer ${token}`;
+              } catch {
+                // Server rejects unauthenticated stream calls cleanly
+              }
+            }
             const response = await fetch('/api/gemini/chat-stream', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers,
               body: JSON.stringify({
                 model: chatOptions.model,
                 message,
@@ -257,11 +268,26 @@ export class GoogleGenAI {
 
     this.live = {
       connect: async (options: LiveConnectOptions): Promise<LiveSession> => {
+        let token = '';
+        if (isSupabaseConfigured) {
+          try {
+            const { data } = await supabase.auth.getSession();
+            token = data?.session?.access_token || '';
+          } catch {
+            token = '';
+          }
+        }
+        if (!token) {
+          const err = new Error('Please sign in before starting a Live voice session.');
+          options.callbacks?.onerror?.(err);
+          throw err;
+        }
+
         return new Promise((resolve, reject) => {
           const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
           const wsUrl = `${protocol}//${window.location.host}/api/live`;
 
-          const ws = new WebSocket(wsUrl);
+          const ws = new WebSocket(wsUrl, ['afriestate-live', token]);
           let didOpen = false;
           let settled = false;
 

@@ -55,7 +55,6 @@ import {
 import type { StayPropertyProfile } from '../../data/stayDetailData';
 import BrandLogo from '../BrandLogo';
 import { WidgetTabGroup } from '../widgets/EmbeddedWidgetToolkit';
-import { STAY_CATALOG_PROPERTIES } from '../../data/stayDetailData';
 import { COUNTRY_MARKET_GUIDES } from '../../data/africanNeighborhoodDatabase';
 import {
   useAdminState,
@@ -70,6 +69,7 @@ import {
   fetchAdminProfilesAndKyc,
   syncAdminPropertyReviewRpc,
   syncAdminUserGovernanceRpc,
+  type AdminRemotePaymentSettlement,
 } from '../../lib/data';
 import {
   SEED_COMPLIANCE_CASES,
@@ -148,8 +148,8 @@ const EXTRA_PARTNER_USERS: Omit<ManagedAccount, 'id'>[] = [
     name: 'Cape Grand Hospitality Group',
     role: 'Agency',
     roleKey: 'hotel_manager',
-    agency: 'The African Grand Hotel',
-    email: 'reservations@africangrand.co.za',
+    agency: 'Cape Grand Hospitality Group',
+    email: 'reservations@capegrandhospitality.co.za',
     phone: '+27 21 438 9920',
     location: 'Camps Bay, Cape Town, South Africa',
     country: 'South Africa',
@@ -287,7 +287,7 @@ function loadAdminOpsState(): PersistedAdminOpsState {
     if (!raw) {
       return {
         customUsers: [],
-        transactions: SEED_TRANSACTIONS,
+        transactions: [],
         complianceCases: SEED_COMPLIANCE_CASES,
         moderationReports: SEED_MODERATION_REPORTS,
         tickets: SEED_TICKETS,
@@ -296,7 +296,7 @@ function loadAdminOpsState(): PersistedAdminOpsState {
     const parsed = JSON.parse(raw) as Partial<PersistedAdminOpsState>;
     return {
       customUsers: Array.isArray(parsed.customUsers) ? parsed.customUsers : [],
-      transactions: Array.isArray(parsed.transactions) && parsed.transactions.length > 0 ? parsed.transactions : SEED_TRANSACTIONS,
+      transactions: [],
       complianceCases: Array.isArray(parsed.complianceCases) && parsed.complianceCases.length > 0 ? parsed.complianceCases : SEED_COMPLIANCE_CASES,
       moderationReports: Array.isArray(parsed.moderationReports) && parsed.moderationReports.length > 0 ? parsed.moderationReports : SEED_MODERATION_REPORTS,
       tickets: Array.isArray(parsed.tickets) && parsed.tickets.length > 0 ? parsed.tickets : SEED_TICKETS,
@@ -304,7 +304,7 @@ function loadAdminOpsState(): PersistedAdminOpsState {
   } catch {
     return {
       customUsers: [],
-      transactions: SEED_TRANSACTIONS,
+      transactions: [],
       complianceCases: SEED_COMPLIANCE_CASES,
       moderationReports: SEED_MODERATION_REPORTS,
       tickets: SEED_TICKETS,
@@ -418,8 +418,9 @@ export default function SuperAdminDashboard({
   // Country governance state
   const [selectedCountryCode, setSelectedCountryCode] = useState<string>('ZA');
 
-  // Financials & Escrow state
-  const [transactions, setTransactions] = useState<EscrowTransaction[]>(() => initialOpsRef.current!.transactions);
+  // Financials & Escrow state (strictly live DB ledger; never pre-seeded fake cash)
+  const [transactions, setTransactions] = useState<EscrowTransaction[]>([]);
+  const [settledPayments, setSettledPayments] = useState<AdminRemotePaymentSettlement[]>([]);
 
   // Compliance & Support state
   const [complianceCases, setComplianceCases] = useState<ComplianceCase[]>(() => initialOpsRef.current!.complianceCases);
@@ -543,11 +544,28 @@ export default function SuperAdminDashboard({
         });
       }
 
-      if (ledger.escrowRows.length > 0 || ledger.stayBookings.length > 0) {
+      if (ledger.paymentSettlements.length > 0) {
+        setSettledPayments(ledger.paymentSettlements);
+      }
+
+      if (ledger.escrowRows.length > 0 || ledger.stayBookings.length > 0 || ledger.paymentSettlements.length > 0) {
         setTransactions((prev) => {
           const seenIds = new Set(prev.map((t) => t.id));
+          const fromSettlements: EscrowTransaction[] = ledger.paymentSettlements
+            .filter((p) => !seenIds.has(p.reference))
+            .map((p) => ({
+              id: p.reference,
+              type: 'Verified Settlement',
+              senderName: p.provider,
+              receiverName: 'AfriEstate Treasury',
+              assetName: `${p.category} (${p.currency})`,
+              amount: p.amountZar,
+              fee: p.amountZar,
+              status: p.status === 'Settled' ? 'Completed' : 'Pending Escrow',
+              timestamp: p.createdAt,
+            }));
           const fromBookings: EscrowTransaction[] = ledger.stayBookings
-            .filter((b) => !seenIds.has(b.bookingRef))
+            .filter((b) => !seenIds.has(b.bookingRef) && !fromSettlements.some((s) => s.id === b.bookingRef))
             .slice(0, 15)
             .map((b) => ({
               id: b.bookingRef,
@@ -592,7 +610,7 @@ export default function SuperAdminDashboard({
                 timestamp: e.createdAt,
               };
             });
-          return [...fromEscrow, ...fromBookings, ...prev];
+          return [...fromSettlements, ...fromEscrow, ...fromBookings, ...prev];
         });
       }
     })();
@@ -758,7 +776,7 @@ export default function SuperAdminDashboard({
     });
 
     const stayMap = new Map<string, StayPropertyProfile>();
-    [...publishedStays, ...STAY_CATALOG_PROPERTIES].forEach((s) => {
+    publishedStays.forEach((s) => {
       if (!propRows.some((p) => p.id === s.id) && !stayMap.has(s.id)) {
         stayMap.set(s.id, s);
       }
@@ -872,6 +890,9 @@ export default function SuperAdminDashboard({
     const visibleListings = unifiedListings.filter((l) => !l.hidden);
     const totalValuationZar = visibleListings.reduce((sum, l) => sum + (l.price || 0), 0);
     const totalCommissionRunRate = countryMetrics.reduce((sum, c) => sum + (c.enabled ? c.monthlyCommissionZar : 0), 0);
+    const verifiedSettledRevenueZar = settledPayments
+      .filter((p) => p.status === 'Settled')
+      .reduce((sum, p) => sum + (Number(p.amountZar) || 0), 0);
     const pendingVerifications =
       visibleListings.filter((l) => l.status === PropertyStatus.PENDING || !l.verified).length +
       managedAccounts.filter((u) => u.status === 'Pending Verification' || u.kycStatus === 'Pending').length;
@@ -890,13 +911,15 @@ export default function SuperAdminDashboard({
       totalListings: visibleListings.length,
       totalValuationZar,
       totalCommissionRunRate,
+      verifiedSettledRevenueZar,
+      settledCount: settledPayments.filter((p) => p.status === 'Settled').length,
       pendingVerifications,
       enabledCountriesCount,
       totalCountries: countryConfigs.length,
       totalAccounts: managedAccounts.length,
       verticalCounts,
     };
-  }, [unifiedListings, countryMetrics, managedAccounts, countryConfigs]);
+  }, [unifiedListings, countryMetrics, managedAccounts, countryConfigs, settledPayments]);
 
   // --- MUTATION HANDLERS (ALL PERSIST TO AdminStateContext + SUPABASE RPC + SYNC LIVE) ---
   const handleUserMutation = (
@@ -1406,12 +1429,14 @@ export default function SuperAdminDashboard({
                 </div>
 
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Monthly Commission Run-Rate</p>
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Verified Settled Revenue ({executiveStats.settledCount} receipts)
+                  </p>
                   <p className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1.5">
-                    {formatMoney(executiveStats.totalCommissionRunRate)}
+                    {formatMoney(executiveStats.verifiedSettledRevenueZar)}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
-                    {settings.commissionRates.shortStayPercent}% Stay · {settings.commissionRates.longTermPlacementPercent}% Rent · {settings.commissionRates.hotelCommissionPercent}% Hotel
+                    Projected capacity (est.): {formatMoney(executiveStats.totalCommissionRunRate)}/mo · {settings.commissionRates.shortStayPercent}% Stay · {settings.commissionRates.hotelCommissionPercent}% Hotel
                   </p>
                 </div>
 
@@ -2261,7 +2286,7 @@ export default function SuperAdminDashboard({
                           <th className="px-4 py-3">Market</th>
                           <th className="px-4 py-3 text-right">Listings</th>
                           <th className="px-4 py-3 text-right">Roles</th>
-                          <th className="px-4 py-3 text-right">Monthly Commission</th>
+                          <th className="px-4 py-3 text-right">Projected Capacity (Est.)</th>
                           <th className="px-4 py-3 text-right">VAT</th>
                           <th className="px-4 py-3 text-right">Market State</th>
                         </tr>
@@ -2485,11 +2510,37 @@ export default function SuperAdminDashboard({
                 </div>
               </div>
 
+              {/* Verified Settled Revenue vs Projected Capacity Summary */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Verified Settled Payment Revenue (Gateway Ledger)
+                  </p>
+                  <p className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1.5">
+                    {formatMoney(executiveStats.verifiedSettledRevenueZar)}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    {executiveStats.settledCount} verified provider settlements recorded on server
+                  </p>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Projected Monthly Commission Capacity (Unsettled Estimate)
+                  </p>
+                  <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1.5">
+                    {formatMoney(executiveStats.totalCommissionRunRate)}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Modeled across active listings and fee rates; excludes unsettled bookings
+                  </p>
+                </div>
+              </div>
+
               {/* Escrow & Payout Ledger */}
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                 <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
                   <h2 className="font-heading text-base font-bold text-slate-900 dark:text-white">
-                    Escrow Settlements &amp; Commission Payouts
+                    Settlements, Bookings &amp; Escrow Ledger
                   </h2>
                   <button
                     type="button"
@@ -2513,7 +2564,13 @@ export default function SuperAdminDashboard({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {transactions.map((tx) => (
+                      {transactions.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                            No verified gateway settlements or escrow records recorded yet.
+                          </td>
+                        </tr>
+                      ) : transactions.map((tx) => (
                         <tr key={tx.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                           <td className="px-4 py-3 font-mono text-slate-500">{tx.id}</td>
                           <td className="px-4 py-3">

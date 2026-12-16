@@ -13,7 +13,6 @@ import ImageDropzoneUploader, { type PresetImageOption } from './ImageDropzoneUp
 import {
   assertCanPublish,
   checkSubmissionThrottle,
-  generateListingSignature,
   sanitizeSafeUrl,
   sanitizeText,
 } from '../lib/security';
@@ -55,9 +54,9 @@ const emptyProperty: Omit<Property, 'id' | 'agent' | 'featured' | 'smartContract
   images: ['/images/50_88d3447798594a3781403aa23f0baf00_t_w_1440_h_900.jpg'],
   virtualTourUrl: '',
   vrTourUrl: '',
-  verified: true,
+  verified: false,
   views: 0,
-  status: PropertyStatus.ACTIVE,
+  status: PropertyStatus.PENDING,
   dateListed: 0,
   saves: 0,
   hasSolar: false,
@@ -245,10 +244,6 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
             return;
         }
         const isDraftPrecheck = property.status === PropertyStatus.DRAFT;
-        if (!isDraftPrecheck && (settings.securityPolicies.strictTitleDeedVerification || rolePolicy.verificationBadgeRequired) && !property.verified) {
-            setFormError('Title deed / cryptographic integrity verification is required by Platform Governance before publishing live.');
-            return;
-        }
 
         const targetCountryCfg = countryConfigs.find(
           (c) => c.name.toLowerCase() === (property.country || 'South Africa').toLowerCase()
@@ -280,7 +275,6 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
         }
 
         const id = propertyToEdit?.id || `prop_${Date.now().toString(36)}`;
-        const sig = generateListingSignature(id, currentUser.username, Number(property.price));
         const sanitizedImages = (property.images || [])
             .map((img) => sanitizeSafeUrl(img, ''))
             .filter(Boolean);
@@ -289,13 +283,12 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                 ? sanitizedImages
                 : ['/images/50_88d3447798594a3781403aa23f0baf00_t_w_1440_h_900.jpg'];
 
-        const isDraft = property.status === PropertyStatus.DRAFT;
-        const holdForModeration = !isDraft && !propertyToEdit && settings.securityPolicies.autoModerateListings;
+        const isDraft = isDraftPrecheck;
         const resolvedStatus = isDraft
           ? PropertyStatus.DRAFT
-          : holdForModeration
-          ? PropertyStatus.PENDING
-          : PropertyStatus.ACTIVE;
+          : currentUser.isSuperAdmin && property.status === PropertyStatus.ACTIVE
+          ? PropertyStatus.ACTIVE
+          : PropertyStatus.PENDING;
 
         const propertyData: Property = {
             ...property,
@@ -317,25 +310,20 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
             agent: propertyToEdit?.agent || {
                 name: sanitizeText(currentUser.fullName || currentUser.username, 80),
                 phone: sanitizeText(currentUser.phone || '+27 21 555 0100', 30),
-                verified: Boolean(currentUser.isVerified ?? true),
-                rating: 4.9,
-                reviewCount: 1,
+                verified: Boolean(currentUser.isVerified),
+                rating: 0,
+                reviewCount: 0,
             },
-            featured: propertyToEdit?.featured ?? (!isDraft && !holdForModeration),
-            verified: Boolean(property.verified),
-            verificationDetails: property.verificationDetails || {
-                verifiedDate: new Date().toISOString().split('T')[0],
-                titleDeedNumber: sig,
-                inspectionDate: new Date().toISOString().split('T')[0],
-                registryStatus: property.verified ? 'Registry Checked · Integrity Signed' : 'Owner Attested',
-                surveyVerified: true,
-            },
+            // Featured promotion and registry verification badges are issued only via moderation/paid boost settlement
+            featured: Boolean(currentUser.isSuperAdmin && propertyToEdit?.featured),
+            verified: Boolean(currentUser.isSuperAdmin && propertyToEdit?.verified),
+            verificationDetails: propertyToEdit?.verificationDetails,
         };
 
         addToast(
-          holdForModeration
-            ? `"${cleanTitle}" submitted to Super Admin approval queue (${sig}).`
-            : `"${cleanTitle}" published live (${sig})!`,
+          isDraft
+            ? `"${cleanTitle}" saved as a private draft.`
+            : `"${cleanTitle}" submitted for moderation review before live release.`,
           'success'
         );
         onSave(propertyData);
@@ -401,32 +389,27 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                         </div>
                     </div>
 
-                    {/* Publish Status + Security Verification */}
+                    {/* Publish Status + Moderation Governance Notice */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-[#FAF8F5] dark:bg-slate-800/60 p-4 rounded-xl border border-slate-200 dark:border-slate-700">
                         <div>
-                            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">Publication Status</label>
+                            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">Submission Status</label>
                             <select
                               name="status"
                               value={property.status}
                               onChange={handleChange}
                               className="w-full input text-xs"
                             >
-                              <option value={PropertyStatus.ACTIVE}>Publish Live Immediately (Active)</option>
+                              {currentUser.isSuperAdmin && (
+                                <option value={PropertyStatus.ACTIVE}>Approve &amp; Publish Active</option>
+                              )}
+                              <option value={PropertyStatus.PENDING}>Submit for Moderation Review</option>
                               <option value={PropertyStatus.DRAFT}>Save as Private Draft</option>
                             </select>
                         </div>
                         <div className="flex items-center">
-                            <label className="flex items-center gap-3 cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={property.verified || false}
-                                    onChange={e => setProperty(p => ({...p, verified: e.target.checked}))}
-                                    className="h-4 w-4 rounded border-gray-300 text-emerald-700 focus:ring-emerald-700"
-                                />
-                                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                                    Enable Cryptographic Integrity Verification Badge
-                                </span>
-                            </label>
+                            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                              Title-deed verification badges and Featured placement are assigned by Platform Moderation or completed boost checkout.
+                            </p>
                         </div>
                     </div>
 

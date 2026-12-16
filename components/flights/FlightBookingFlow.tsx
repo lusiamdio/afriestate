@@ -14,7 +14,6 @@ import {
   SparklesIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { supabase } from '../../lib/supabase';
 import {
   DESTINATION_PHOTOS,
   FARE_TIER_CONFIG,
@@ -29,7 +28,7 @@ import type { FlightSearchParams } from './FlightSearchWidget';
 import type { User } from '../../types';
 import { useCurrency } from '../../contexts/CurrencyContext';
 import { useToast } from '../../contexts/ToastContext';
-import { generateSecureBookingRef, isValidEmail, isValidPhone, sanitizeText } from '../../lib/security';
+import { generateSecureBookingRef, isValidEmail, isValidPhone, sanitizeText, validateCreditCard } from '../../lib/security';
 import { fetchJsonStrict } from '../../lib/http';
 import { validateVisaCardPav } from '../../lib/banking';
 import AirlineLogo from './AirlineLogo';
@@ -222,18 +221,21 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
       const digits = cardNumber.replace(/\D/g, '');
       const cleanExpiry = cardExpiry.trim();
       const cleanCvv = cardCvv.replace(/\D/g, '');
-      if (digits.length < 13 || digits.length > 19 || !/^(0[1-9]|1[0-2])\/\d{2,4}$/.test(cleanExpiry) || cleanCvv.length < 3) {
-        setPaymentError('Card details could not be verified. Enter valid card number (13-19 digits), MM/YY expiry, and CVV.');
+      const cardCheck = validateCreditCard(digits);
+      if (
+        !cardCheck.valid ||
+        !/^(0[1-9]|1[0-2])\/\d{2,4}$/.test(cleanExpiry) ||
+        cleanCvv.length < 3 ||
+        cleanCvv.length > 4
+      ) {
+        setPaymentError(
+          cardCheck.reason ||
+            'Card details could not be verified. Enter valid card number (13-19 digits), MM/YY expiry, and CVV.'
+        );
         return;
       }
-      cardLast4 = digits.slice(-4);
-      cardBrand = digits.startsWith('4')
-        ? 'Visa'
-        : /^5[1-5]/.test(digits)
-        ? 'Mastercard'
-        : /^3[47]/.test(digits)
-        ? 'Amex'
-        : 'Card';
+      cardLast4 = cardCheck.last4;
+      cardBrand = cardCheck.cardType.brand !== 'Unknown' ? cardCheck.cardType.brand : 'Card';
     }
     if (paymentMethod.includes('Mobile Money') && mobileMoneyPhone.replace(/\D/g, '').length < 8) {
       setPaymentError('Mobile Money MSISDN appears incomplete. Please verify your number.');
@@ -246,11 +248,11 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
     setIsProcessingPayment(true);
     try {
       let pavMeta: Record<string, string | undefined> = {};
-      if (paymentMethod === 'Card') {
+      if (paymentMethod === 'Card' && cardLast4) {
         const pavValidation = await validateVisaCardPav({
-          cardNumber,
+          cardLast4,
+          cardBrand,
           cardExpiry: cardExpiry.trim(),
-          cardCvv: cardCvv.replace(/\D/g, ''),
         });
         cardBrand = pavValidation.cardBrand;
         cardLast4 = pavValidation.cardLast4;
@@ -327,35 +329,6 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
       };
       setConfirmedTrip(record);
       setStage('confirmed');
-      try {
-        const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
-        if (authData?.user?.id && data.settlementId) {
-          await supabase.from('payment_settlements').insert({
-            settlement_id: data.settlementId,
-            transaction_ref: ref,
-            authorization_code: data.authorizationCode || null,
-            user_id: authData.user.id,
-            booking_category: 'flight',
-            item_id: flight.id,
-            item_title: `${flight.airline} ${flight.flightNumber} (${flight.origin} -> ${flight.destination})`,
-            amount: grandTotalZar,
-            currency,
-            payment_method: paymentMethod,
-            customer_name: leadName,
-            customer_email: cleanEmail.toLowerCase(),
-            status: 'Settled',
-            metadata: {
-              flightNumber: flight.flightNumber,
-              departureDate: search.departDate,
-              cabin: search.cabin,
-              fareTier: selectedTier,
-            },
-            settled_at: data.settledAt || new Date().toISOString(),
-          });
-        }
-      } catch {
-        // Non-blocking settlement audit persistence
-      }
       onBookingCompleted(record);
       addToast(`Real-time settlement ${ref} confirmed!`, 'success');
     } catch (err: any) {

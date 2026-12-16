@@ -47,7 +47,11 @@ const KycVerificationPanel: React.FC<KycVerificationPanelProps> = ({ user, onSta
     try {
       const result = await createKycVerification(
         { id: user.id, username: user.username, role: user.role },
-        documentType,
+        {
+          documentType,
+          idDocumentFile: idDocument,
+          selfieFile: selfie,
+        },
       );
       setVerification(result);
       onStatusChange?.(result);

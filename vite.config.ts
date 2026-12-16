@@ -12,5 +12,18 @@ export default defineConfig({
     alias: {
       '@': path.resolve(__dirname, '.'),
     }
-  }
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          three: ['three'],
+          supabase: ['@supabase/supabase-js'],
+          maps: ['@vis.gl/react-google-maps'],
+          icons: ['@heroicons/react', 'lucide-react'],
+          markdown: ['react-markdown'],
+        },
+      },
+    },
+  },
 });

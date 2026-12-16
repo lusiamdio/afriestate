@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { Suspense, useState } from 'react';
 import { CloseIcon } from './icons/NavIcons';
 import { CubeTransparentIcon, GlobeAltIcon } from '@heroicons/react/24/outline';
-import Property3DScene from './three/Property3DScene';
 import type { Property } from '../types';
+
+const Property3DScene = React.lazy(() => import('./three/Property3DScene'));
 
 interface VRTourModalProps {
   isOpen: boolean;
@@ -72,7 +73,15 @@ const VRTourModal: React.FC<VRTourModalProps> = ({ isOpen, onClose, url, propert
         onClick={(e) => e.stopPropagation()}
       >
         {viewMode === '3d-twin' || !hasExternalEmbed ? (
-          <Property3DScene property={property || null} />
+          <Suspense
+            fallback={
+              <div className="w-full h-full flex items-center justify-center bg-slate-900 text-slate-300 text-sm">
+                Loading 3D architectural twin...
+              </div>
+            }
+          >
+            <Property3DScene property={property || null} />
+          </Suspense>
         ) : (
           <iframe
             src={url}

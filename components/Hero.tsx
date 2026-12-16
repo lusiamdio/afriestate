@@ -67,59 +67,6 @@ const HERO_BACKDROPS = [
   },
 ];
 
-const FALLBACK_SHOWCASE = [
-  {
-    title: 'Atlantic Seaboard Coastal Villa',
-    city: 'Cape Town',
-    country: 'South Africa',
-    image: '/images/Property-1b0835e9d2737f661ff88feb4dfa6cdf-128596052.jpg',
-    priceLabel: 'R2.45M',
-    views: 4820,
-    enquiries: 24,
-    type: 'Buy',
-  },
-  {
-    title: 'Modern Eco-Architectural Estate',
-    city: 'Johannesburg',
-    country: 'South Africa',
-    image: '/images/565600_H_39.jpg',
-    priceLabel: 'R12.5M',
-    views: 6120,
-    enquiries: 31,
-    type: 'Invest',
-  },
-  {
-    title: 'Westlands Skyline Penthouses',
-    city: 'Nairobi',
-    country: 'Kenya',
-    image: '/images/L_d8d3ea64-9d61-4231-8889-fefbddde1878.jpg',
-    priceLabel: 'KSh 32M',
-    views: 5120,
-    enquiries: 19,
-    type: 'Invest',
-  },
-  {
-    title: 'Victoria Island Marina Residence',
-    city: 'Lagos',
-    country: 'Nigeria',
-    image: '/images/Property-42d59deaa057e70bb379790361418ee2-128596051.jpg',
-    priceLabel: '₦450M',
-    views: 7420,
-    enquiries: 29,
-    type: 'Buy',
-  },
-  {
-    title: 'Cantonments Diplomatic Compound',
-    city: 'Accra',
-    country: 'Ghana',
-    image: '/images/Property-ea7809975b5ff10a6c6dfa6b98a26492-116572885.jpg',
-    priceLabel: 'GH₵ 4.8M',
-    views: 4920,
-    enquiries: 22,
-    type: 'Rent',
-  },
-];
-
 const formatCompactViews = (count: number) => {
   if (count >= 1000) return `${(count / 1000).toFixed(1)}k`;
   return String(count);
@@ -160,20 +107,6 @@ const Hero: React.FC<HeroProps> = ({
     }
   };
 
-  const handleFallbackClick = (item: typeof FALLBACK_SHOWCASE[0]) => {
-    onFilterChange('location', item.city);
-    if (item.type === 'Invest') {
-      onFilterChange('mode', 'invest');
-    } else if (item.type === 'Rent') {
-      onFilterChange('mode', 'rent');
-    } else {
-      onFilterChange('mode', 'buy');
-    }
-    if (onMarketSelect) {
-      onMarketSelect(item.city);
-    }
-  };
-
   const currentBackdrop = HERO_BACKDROPS[activeBackdropIndex];
 
   return (
@@ -195,7 +128,9 @@ const Hero: React.FC<HeroProps> = ({
       <div className="relative z-10 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-10 flex flex-col items-center text-center">
         {/* Market Coverage Line */}
         <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-slate-300 mb-5">
-          <span>10,000+ Vetted African Listings</span>
+          <span>
+            {properties.length > 0 ? `${properties.length} Live African Listings` : 'Verified African Listings'}
+          </span>
           <span aria-hidden="true" className="text-slate-500">·</span>
           <span>54 Continental Markets</span>
         </div>
@@ -249,130 +184,91 @@ const Hero: React.FC<HeroProps> = ({
         </div>
 
         {/* 3. Dynamic Trending Section: Ranked Automatically by Most Views & Enquiries */}
-        <div className="mt-10 w-full">
-          <div className="flex flex-col items-center justify-center text-center gap-1 mb-4 px-1">
-            <p className="text-xs uppercase tracking-wider font-semibold text-amber-300">
-              Trending Pan-African Properties
-            </p>
-            <p className="text-[11px] text-slate-300/90">
-              Automatically ranked by highest buyer views and direct enquiries · Select any listing to inspect details
-            </p>
-          </div>
+        {trendingListings.length > 0 && (
+          <div className="mt-10 w-full">
+            <div className="flex flex-col items-center justify-center text-center gap-1 mb-4 px-1">
+              <p className="text-xs uppercase tracking-wider font-semibold text-amber-300">
+                Trending Pan-African Properties
+              </p>
+              <p className="text-[11px] text-slate-300/90">
+                Automatically ranked by highest buyer views and direct enquiries · Select any listing to inspect details
+              </p>
+            </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
-            {trendingListings.length > 0
-              ? trendingListings.map(({ property, views, enquiries }, idx) => {
-                  const intentLabel =
-                    property.listingType === ListingType.FOR_INVESTMENT
-                      ? 'Invest'
-                      : property.listingType === ListingType.RENT
-                      ? 'Rent'
-                      : 'Buy';
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
+              {trendingListings.map(({ property, views, enquiries }, idx) => {
+                const intentLabel =
+                  property.listingType === ListingType.FOR_INVESTMENT
+                    ? 'Invest'
+                    : property.listingType === ListingType.RENT
+                    ? 'Rent'
+                    : 'Buy';
 
-                  return (
-                    <button
-                      key={property.id}
-                      type="button"
-                      onClick={() => {
-                        if (onOpenDetailModal) {
-                          onOpenDetailModal(property);
-                        } else {
-                          handleMarketClick(property.address.city);
-                        }
-                      }}
-                      className="group relative text-left rounded-xl overflow-hidden bg-slate-900/85 hover:bg-slate-900 transition-all duration-200 shadow-lg hover:shadow-2xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
-                    >
-                      <div className="relative h-32 w-full overflow-hidden bg-slate-800">
-                        <img
-                          src={property.images?.[0] || HERO_BACKDROPS[idx % HERO_BACKDROPS.length].image}
-                          alt={property.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                          loading="lazy"
-                        />
-                        <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/35 to-transparent" />
-
-                        <div className="absolute top-2 left-2 right-2 flex items-center justify-between text-[10px] font-semibold text-white">
-                          <span className="font-mono bg-slate-950/80 px-1.5 py-0.5 rounded text-amber-300 tabular-nums">
-                            #0{idx + 1} · {intentLabel}
-                          </span>
-                        </div>
-
-                        <div className="absolute bottom-2 left-2.5 right-2.5 flex items-baseline justify-between text-white">
-                          <span className="text-xs font-bold text-amber-300 font-mono tabular-nums truncate">
-                            {formatCurrency(property.price)}
-                            {property.perNightPrice ? '/nt' : property.listingType === ListingType.RENT ? '/mo' : ''}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="p-3">
-                        <div className="flex items-center gap-1 text-[11px] font-semibold text-white truncate">
-                          <MapPinIcon className="w-3 h-3 text-amber-400 shrink-0" />
-                          <span className="truncate">
-                            {property.address.city}, {property.country || 'Africa'}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-300 truncate mt-0.5" title={property.title}>
-                          {property.title}
-                        </p>
-
-                        <div className="mt-2.5 pt-2 flex items-center justify-between text-[10px] text-slate-400 font-mono tabular-nums">
-                          <span className="inline-flex items-center gap-1">
-                            <EyeIcon className="w-3 h-3 text-slate-400" />
-                            {formatCompactViews(views)} views
-                          </span>
-                          <span className="inline-flex items-center gap-1 text-emerald-300">
-                            <ChatBubbleLeftRightIcon className="w-3 h-3" />
-                            {enquiries} enq.
-                          </span>
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })
-              : FALLBACK_SHOWCASE.map((item, idx) => (
+                return (
                   <button
-                    key={item.title}
+                    key={property.id}
                     type="button"
-                    onClick={() => handleFallbackClick(item)}
+                    onClick={() => {
+                      if (onOpenDetailModal) {
+                        onOpenDetailModal(property);
+                      } else {
+                        handleMarketClick(property.address.city);
+                      }
+                    }}
                     className="group relative text-left rounded-xl overflow-hidden bg-slate-900/85 hover:bg-slate-900 transition-all duration-200 shadow-lg hover:shadow-2xl focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                   >
                     <div className="relative h-32 w-full overflow-hidden bg-slate-800">
                       <img
-                        src={item.image}
-                        alt={item.title}
+                        src={property.images?.[0] || HERO_BACKDROPS[idx % HERO_BACKDROPS.length].image}
+                        alt={property.title}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                         loading="lazy"
                       />
                       <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/35 to-transparent" />
-                      <div className="absolute top-2 left-2">
-                        <span className="font-mono text-[10px] bg-slate-950/80 px-1.5 py-0.5 rounded text-amber-300 tabular-nums">
-                          #0{idx + 1} · {item.type}
+
+                      <div className="absolute top-2 left-2 right-2 flex items-center justify-between text-[10px] font-semibold text-white">
+                        <span className="font-mono bg-slate-950/80 px-1.5 py-0.5 rounded text-amber-300 tabular-nums">
+                          #0{idx + 1} · {intentLabel}
                         </span>
                       </div>
-                      <div className="absolute bottom-2 left-2.5 right-2.5">
-                        <span className="text-xs font-bold text-amber-300 font-mono tabular-nums">
-                          {item.priceLabel}
+
+                      <div className="absolute bottom-2 left-2.5 right-2.5 flex items-baseline justify-between text-white">
+                        <span className="text-xs font-bold text-amber-300 font-mono tabular-nums truncate">
+                          {formatCurrency(property.price)}
+                          {property.perNightPrice ? '/nt' : property.listingType === ListingType.RENT ? '/mo' : ''}
                         </span>
                       </div>
                     </div>
+
                     <div className="p-3">
                       <div className="flex items-center gap-1 text-[11px] font-semibold text-white truncate">
                         <MapPinIcon className="w-3 h-3 text-amber-400 shrink-0" />
-                        <span className="truncate">{item.city}, {item.country}</span>
+                        <span className="truncate">
+                          {property.address.city}, {property.country || 'Africa'}
+                        </span>
                       </div>
-                      <p className="text-[11px] text-slate-300 truncate mt-0.5">{item.title}</p>
+                      <p className="text-[11px] text-slate-300 truncate mt-0.5" title={property.title}>
+                        {property.title}
+                      </p>
+
                       <div className="mt-2.5 pt-2 flex items-center justify-between text-[10px] text-slate-400 font-mono tabular-nums">
-                        <span>{formatCompactViews(item.views)} views</span>
-                        <span className="text-emerald-300">{item.enquiries} enq.</span>
+                        <span className="inline-flex items-center gap-1">
+                          <EyeIcon className="w-3 h-3 text-slate-400" />
+                          {formatCompactViews(views)} views
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-emerald-300">
+                          <ChatBubbleLeftRightIcon className="w-3 h-3" />
+                          {enquiries} enq.
+                        </span>
                       </div>
                     </div>
                   </button>
-                ))}
+                );
+              })}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* 4. Geographic Quick Access Strip: 54 African Markets */}
         <div className="mt-8 w-full text-center">

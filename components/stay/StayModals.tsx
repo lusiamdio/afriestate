@@ -899,7 +899,7 @@ export const TransparentBookingModal: React.FC<{
   const handleShortStaySettled = async (receipt: SettlementReceipt) => {
     const cleanedName = sanitizeText(guestName, 120);
     const cleanedEmail = guestEmail.trim().toLowerCase();
-    await createStayBooking({
+    const savedStay = await createStayBooking({
       propertyId: property.id,
       propertyName: property.name,
       roomId: room.id,
@@ -924,22 +924,27 @@ export const TransparentBookingModal: React.FC<{
     });
     addPlatformBooking({
       category: 'short-stay',
-      reference: receipt.transactionRef,
+      reference: savedStay.bookingRef,
       title: `${property.name} · ${room.name}`,
-      subtitle: `${ratePlan.name} · ${nights} night(s) (${guestsLabel})`,
+      subtitle: `${ratePlan.name} · ${savedStay.nights} night(s) (${guestsLabel})`,
       city: property.city || property.locationLabel || 'Cape Town',
       startDate: checkIn,
       endDate: checkOut,
-      amountZar: payToday,
-      status: 'Confirmed',
+      amountZar: savedStay.payToday,
+      status: savedStay.status,
       customerName: cleanedName,
       customerEmail: cleanedEmail,
       targetPage: 'book-a-stay',
     });
     setSettledReceipt(receipt);
-    setBookingRef(receipt.transactionRef);
+    setBookingRef(savedStay.bookingRef);
     setConfirmed(true);
-    addToast(`Short-stay payment settled & confirmed (${receipt.transactionRef})!`, 'success');
+    addToast(
+      savedStay.status === 'Confirmed'
+        ? `Short-stay payment settled & confirmed (${savedStay.bookingRef})!`
+        : `Short-stay reservation recorded as ${savedStay.status} (${savedStay.bookingRef}).`,
+      'success'
+    );
   };
 
   const handleConfirmLeaseInquiry = async (e: React.FormEvent) => {

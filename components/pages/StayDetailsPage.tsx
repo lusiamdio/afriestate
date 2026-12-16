@@ -31,13 +31,12 @@ import { HeartIcon as HeartSolidIcon, StarIcon as StarSolidIcon } from '@heroico
 import {
   ACCESSIBILITY_FEATURES,
   AMENITIES_BY_GROUP,
-  FLAGSHIP_AFRICAN_GRAND_HOTEL,
+  createDefaultStayProfileTemplate,
   INVESTMENT_MODE_DEVELOPMENTS,
   NEARBY_LANDMARKS,
   NEIGHBORHOOD_AI_SCORES,
   REVIEW_CATEGORY_SCORES,
   ROOM_CATALOG,
-  STAY_CATALOG_PROPERTIES,
   VERIFIED_REVIEWS,
   WELLNESS_EXPERIENCES,
   type MapModeType,
@@ -92,19 +91,16 @@ const MAP_MODES: MapModeType[] = [
 ];
 
 function resolveStayProfile(raw: any): StayPropertyProfile {
-  if (!raw) return FLAGSHIP_AFRICAN_GRAND_HOTEL;
+  if (!raw) return createDefaultStayProfileTemplate();
   if (raw.heroImages && raw.specs && typeof raw.nightlyFromZar === 'number') {
     return raw as StayPropertyProfile;
   }
-  const byId = STAY_CATALOG_PROPERTIES.find((p) => p.id === raw.id || p.name === raw.name || p.name === raw.title);
-  if (byId) return byId;
 
-  const parsedNum = Number(String(raw.price || '2450').replace(/[^0-9]/g, '')) || 2450;
-  return {
-    ...FLAGSHIP_AFRICAN_GRAND_HOTEL,
-    id: raw.id || FLAGSHIP_AFRICAN_GRAND_HOTEL.id,
-    name: raw.name || raw.title || FLAGSHIP_AFRICAN_GRAND_HOTEL.name,
-    locationLabel: raw.location || raw.city || FLAGSHIP_AFRICAN_GRAND_HOTEL.locationLabel,
+  const parsedNum = Number(String(raw.price || '0').replace(/[^0-9]/g, '')) || 0;
+  return createDefaultStayProfileTemplate({
+    id: raw.id || '',
+    name: raw.name || raw.title || 'Verified Stay Listing',
+    locationLabel: raw.location || raw.city || '',
     nightlyFromZar: parsedNum,
     monthlyFromZar: Math.round(parsedNum * 19.5),
     heroImages: raw.image
@@ -116,10 +112,9 @@ function resolveStayProfile(raw: any): StayPropertyProfile {
             specs: 'Verified Architectural View',
             aiTags: ['Exterior', 'Verified'],
           },
-          ...FLAGSHIP_AFRICAN_GRAND_HOTEL.heroImages.slice(1),
         ]
-      : FLAGSHIP_AFRICAN_GRAND_HOTEL.heroImages,
-  };
+      : createDefaultStayProfileTemplate().heroImages,
+  });
 }
 
 const StayDetailsPage: React.FC<StayDetailsPageProps> = ({
@@ -182,10 +177,8 @@ const StayDetailsPage: React.FC<StayDetailsPageProps> = ({
     'Honeymoon Hotels',
     'Business Travel Favorites',
   ]);
-  const [selectedCollections, setSelectedCollections] = useState<string[]>(['Cape Town Luxury Trip']);
-  const [recentlyViewed, setRecentlyViewed] = useState<StayPropertyProfile[]>(() =>
-    STAY_CATALOG_PROPERTIES.filter((p) => p.id !== profile.id)
-  );
+  const [selectedCollections, setSelectedCollections] = useState<string[]>(['Saved Stays']);
+  const [recentlyViewed] = useState<StayPropertyProfile[]>([]);
 
   // Modal Open States
   const [isVerificationOpen, setIsVerificationOpen] = useState(false);
@@ -211,13 +204,6 @@ const StayDetailsPage: React.FC<StayDetailsPageProps> = ({
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
-
-  useEffect(() => {
-    setRecentlyViewed((prev) => {
-      const others = STAY_CATALOG_PROPERTIES.filter((p) => p.id !== profile.id);
-      return others.length ? others : prev;
-    });
-  }, [profile.id]);
 
   const photoCategories = useMemo(
     () => ['All', ...Array.from(new Set(profile.heroImages.map((img) => img.category)))],
