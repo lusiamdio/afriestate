@@ -30,8 +30,10 @@ import { useCurrency } from '../../contexts/CurrencyContext';
 import { useToast } from '../../contexts/ToastContext';
 import { generateSecureBookingRef, isValidEmail, isValidPhone, sanitizeText, validateCreditCard } from '../../lib/security';
 import { fetchJsonStrict } from '../../lib/http';
+import { confirmStripeCardCheckout } from '../../lib/stripeClient';
 import { validateVisaCardPav } from '../../lib/banking';
 import AirlineLogo from './AirlineLogo';
+import StripeCardInput, { type StripeCardHandle } from '../payments/StripeCardInput';
 
 export type BookingStage = 'fare' | 'travellers' | 'payment' | 'confirmed';
 
@@ -138,6 +140,23 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
   const [mobileMoneyPhone, setMobileMoneyPhone] = useState('');
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [stripeState, setStripeState] = useState<{
+    loading: boolean;
+    elementsReady: boolean;
+    stripeConfigured: boolean;
+    mode: 'live' | 'test' | 'unconfigured';
+    complete: boolean;
+    error: string | null;
+    handle: StripeCardHandle | null;
+  }>({
+    loading: true,
+    elementsReady: false,
+    stripeConfigured: false,
+    mode: 'unconfigured',
+    complete: false,
+    error: null,
+    handle: null,
+  });
 
   // Confirmation
   const [confirmedTrip, setConfirmedTrip] = useState<BookedTripRecord | null>(null);
@@ -215,9 +234,18 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
       return;
     }
 
+    const useStripeElements = paymentMethod === 'Card' && stripeState.elementsReady && stripeState.handle;
+    const useStripeHostedFallback =
+      paymentMethod === 'Card' && stripeState.stripeConfigured && !stripeState.elementsReady;
+
+    if (useStripeElements && (!stripeState.complete || stripeState.error)) {
+      setPaymentError(stripeState.error || 'Please complete your card number, expiry, and CVC in the Stripe card field.');
+      return;
+    }
+
     let cardBrand: string | undefined;
     let cardLast4: string | undefined;
-    if (paymentMethod === 'Card') {
+    if (paymentMethod === 'Card' && !useStripeElements && !useStripeHostedFallback) {
       const digits = cardNumber.replace(/\D/g, '');
       const cleanExpiry = cardExpiry.trim();
       const cleanCvv = cardCvv.replace(/\D/g, '');
@@ -244,11 +272,61 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
 
     const leadName = `${title} ${sanitizeText(firstName, 40)} ${sanitizeText(lastName, 40)}`.trim();
     const cleanEmail = sanitizeText(email, 120);
+    const flightTitle = `${flight.airline} ${flight.flightNumber} (${flight.origin} -> ${flight.destination})`;
+    const flightMeta = {
+      flightNumber: flight.flightNumber,
+      departureDate: search.departDate,
+      cabin: search.cabin,
+      fareTier: selectedTier,
+    };
 
     setIsProcessingPayment(true);
     try {
+      if (useStripeHostedFallback) {
+        const sessionRes = await fetchJsonStrict<{ ok: boolean; checkoutUrl: string | null }>(
+          '/api/payments/stripe/create-checkout-session',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            timeoutMs: 25000,
+            body: JSON.stringify({
+              bookingCategory: 'flight',
+              itemId: flight.id,
+              itemTitle: flightTitle,
+              amount: grandTotalZar,
+              currency: 'ZAR',
+              customerName: leadName,
+              customerEmail: cleanEmail,
+              metadata: flightMeta,
+            }),
+          }
+        );
+        if (sessionRes.checkoutUrl) {
+          window.location.assign(sessionRes.checkoutUrl);
+          return;
+        }
+        throw new Error('Stripe did not return a hosted checkout URL.');
+      }
+
+      let stripePaymentToken: string | undefined;
+      if (useStripeElements && stripeState.handle) {
+        const confirmed = await confirmStripeCardCheckout({
+          stripe: stripeState.handle.stripe,
+          cardElement: stripeState.handle.cardElement,
+          bookingCategory: 'flight',
+          itemId: flight.id,
+          itemTitle: flightTitle,
+          amount: grandTotalZar,
+          currency: 'ZAR',
+          customerName: leadName,
+          customerEmail: cleanEmail,
+          metadata: flightMeta,
+        });
+        stripePaymentToken = confirmed.paymentIntentId;
+      }
+
       let pavMeta: Record<string, string | undefined> = {};
-      if (paymentMethod === 'Card' && cardLast4) {
+      if (paymentMethod === 'Card' && !stripePaymentToken && cardLast4) {
         const pavValidation = await validateVisaCardPav({
           cardLast4,
           cardBrand,
@@ -270,23 +348,22 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
         body: JSON.stringify({
           bookingCategory: 'flight',
           itemId: flight.id,
-          itemTitle: `${flight.airline} ${flight.flightNumber} (${flight.origin} -> ${flight.destination})`,
+          itemTitle: flightTitle,
           amount: grandTotalZar,
-          currency,
+          currency: 'ZAR',
           paymentMethod,
           customerName: leadName,
           customerEmail: cleanEmail,
           paymentDetails: {
+            provider: stripePaymentToken ? 'stripe' : undefined,
+            paymentToken: stripePaymentToken,
             cardLast4,
             cardBrand,
-            cardExpiry: paymentMethod === 'Card' ? cardExpiry.trim() : undefined,
+            cardExpiry: paymentMethod === 'Card' && !stripePaymentToken ? cardExpiry.trim() : undefined,
             mobileMoneyPhone: paymentMethod.includes('Mobile Money') ? mobileMoneyPhone.trim() : undefined,
           },
           metadata: {
-            flightNumber: flight.flightNumber,
-            departureDate: search.departDate,
-            cabin: search.cabin,
-            fareTier: selectedTier,
+            ...flightMeta,
             ...pavMeta,
           },
         }),
@@ -1125,42 +1202,54 @@ const FlightBookingFlow: React.FC<FlightBookingFlowProps> = ({
 
             {paymentMethod === 'Card' && (
               <div className="space-y-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 mb-1">Card number</label>
-                  <input
-                    type="text"
-                    required
-                    value={cardNumber}
-                    onChange={(e) => setCardNumber(e.target.value)}
-                    placeholder="4532 •••• •••• 1234"
-                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Expiry</label>
-                    <input
-                      type="text"
-                      required
-                      value={cardExpiry}
-                      onChange={(e) => setCardExpiry(e.target.value)}
-                      placeholder="MM/YY"
-                      className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
-                    />
+                <StripeCardInput onStatusChange={setStripeState} />
+
+                {!stripeState.loading && !stripeState.elementsReady && stripeState.stripeConfigured && (
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 text-xs text-slate-600 dark:text-slate-300">
+                    Proceeding transfers you to Stripe&apos;s encrypted checkout page to authorize {formatZar(grandTotalZar)}.
                   </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-500 mb-1">CVV</label>
-                    <input
-                      type="password"
-                      required
-                      maxLength={4}
-                      value={cardCvv}
-                      onChange={(e) => setCardCvv(e.target.value)}
-                      placeholder="•••"
-                      className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
-                    />
-                  </div>
-                </div>
+                )}
+
+                {!stripeState.loading && !stripeState.elementsReady && !stripeState.stripeConfigured && (
+                  <>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 mb-1">Card number</label>
+                      <input
+                        type="text"
+                        required
+                        value={cardNumber}
+                        onChange={(e) => setCardNumber(e.target.value)}
+                        placeholder="4532 •••• •••• 1234"
+                        className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-500 mb-1">Expiry</label>
+                        <input
+                          type="text"
+                          required
+                          value={cardExpiry}
+                          onChange={(e) => setCardExpiry(e.target.value)}
+                          placeholder="MM/YY"
+                          className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-500 mb-1">CVV</label>
+                        <input
+                          type="password"
+                          required
+                          maxLength={4}
+                          value={cardCvv}
+                          onChange={(e) => setCardCvv(e.target.value)}
+                          placeholder="•••"
+                          className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             )}
 

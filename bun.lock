@@ -7,6 +7,7 @@
       "dependencies": {
         "@google/genai": "^3.0.0",
         "@heroicons/react": "^2.2.0",
+        "@stripe/stripe-js": "^10.5.1",
         "@supabase/supabase-js": "^2.104.1",
         "@types/express": "^5.0.6",
         "@types/qrcode": "^1.5.6",
@@ -19,6 +20,7 @@
         "react": "^19.1.1",
         "react-dom": "^19.1.1",
         "react-markdown": "9",
+        "stripe": "^23.3.0",
         "three": "^0.187.0",
         "tsx": "^4.23.15",
         "ws": "^8.23.1",
@@ -210,6 +212,8 @@
     "@rollup/rollup-win32-x64-gnu": ["@rollup/rollup-win32-x64-gnu@4.60.2", "", { "os": "win32", "cpu": "x64" }, "sha512-qdAzEULD+/hzObedtmV6iBpdL5TIbKVztGiK7O3/KYSf+HIzU257+MX1EXJcyIiDbMAqmbwaufcYPvyRryeZtA=="],
 
     "@rollup/rollup-win32-x64-msvc": ["@rollup/rollup-win32-x64-msvc@4.60.2", "", { "os": "win32", "cpu": "x64" }, "sha512-Nd/SgG27WoA9e+/TdK74KnHz852TLa94ovOYySo/yMPuTmpckK/jIF2jSwS3g7ELSKXK13/cVdmg1Z/DaCWKxA=="],
+
+    "@stripe/stripe-js": ["@stripe/stripe-js@10.5.1", "", {}, "sha512-tDWLuYzdwr6r4nFHFPz8M29NZJ6Q0UhJmuqN8+nsWIWCXw29np/7xlmB5P3PC2XEwPbkr7Kf6FTzPV696Umr0g=="],
 
     "@supabase/auth-js": ["@supabase/auth-js@2.104.1", "", { "dependencies": { "tslib": "2.8.1" } }, "sha512-pqFnDKekq1isqlqnzqzyJ3mzmho+o+FjfVTqhKY3PFlwj2anx3OPznO1kbo1ZEwD8zg1r4EAFf/7pplLyX0ocQ=="],
 
@@ -684,6 +688,8 @@
     "stringify-entities": ["stringify-entities@4.0.4", "", { "dependencies": { "character-entities-html4": "^2.0.0", "character-entities-legacy": "^3.0.0" } }, "sha512-IwfBptatlO+QCJUo19AqvrPNqlVMpW9YEL2LIVY+Rpv2qsjCGxaDLNRgeGsQWJhfItebuJhsGSLjaBbNSQ+ieg=="],
 
     "strip-ansi": ["strip-ansi@6.0.1", "", { "dependencies": { "ansi-regex": "^5.0.1" } }, "sha512-Y38VPSHcqkFrCpFnQ9vuSXmquuv5oXOKpGeT6aGrr3o3Gc9AlVa6JBfUSOCnbxGGZF+/0ooI7KrPuUSztUdU5A=="],
+
+    "stripe": ["stripe@23.3.0", "", { "peerDependencies": { "@types/node": ">=20" }, "optionalPeers": ["@types/node"] }, "sha512-bRi5Ow6G0/d+S+lOhlLnpMUqg5j0ZmW/64/GO+Y37VuJghaRctpF0ypnUcC9WKlFczzyFOgZImZsEfR6PPXG6w=="],
 
     "style-to-js": ["style-to-js@1.1.21", "", { "dependencies": { "style-to-object": "1.0.14" } }, "sha512-RjQetxJrrUJLQPHbLku6U/ocGtzyjbJMP9lCNK7Ag0CNh690nSH8woqWH9u16nMjYBAok+i7JO1NP2pOy8IsPQ=="],
 

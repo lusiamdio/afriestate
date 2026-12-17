@@ -31,7 +31,6 @@ import {
   TrendingDown,
   Fuel,
   Hash,
-  Cookie,
   X,
 } from 'lucide-react';
 
@@ -63,8 +62,7 @@ export type EmbeddedWidgetId =
   | 'car-comparison'
   | 'car-depreciation'
   | 'fuel-cost'
-  | 'license-plate'
-  | 'cookie-consent';
+  | 'license-plate';
 
 export interface EmbeddedWidgetSpec {
   id: EmbeddedWidgetId;
@@ -81,8 +79,7 @@ export interface EmbeddedWidgetSpec {
     | 'Utilities & Ownership'
     | 'Account & Data Security'
     | 'Payments & Banking'
-    | 'Contact & Partner Validation'
-    | 'Privacy & Cookie Compliance';
+    | 'Contact & Partner Validation';
 }
 
 export const EMBEDDED_WIDGETS: Record<EmbeddedWidgetId, EmbeddedWidgetSpec> = {
@@ -338,15 +335,6 @@ export const EMBEDDED_WIDGETS: Record<EmbeddedWidgetId, EmbeddedWidgetSpec> = {
     description: 'Verify vehicle registration plate formatting and regional jurisdiction patterns.',
     category: 'Transport & Fleet',
   },
-  'cookie-consent': {
-    id: 'cookie-consent',
-    shortLabel: 'Cookie Consent',
-    title: 'Cookie Consent Banner Generator',
-    src: 'https://cookie-consent.utils.com?embed=1',
-    height: 660,
-    description: 'Configure and preview POPIA/GDPR-compliant consent banners and privacy preference notices.',
-    category: 'Privacy & Cookie Compliance',
-  },
 };
 
 const WIDGET_HEIGHT_CLASSES: Record<EmbeddedWidgetSpec['height'], string> = {
@@ -392,7 +380,6 @@ const WIDGET_ICON_MAP: Record<EmbeddedWidgetId, React.ComponentType<{ className?
   'car-depreciation': TrendingDown,
   'fuel-cost': Fuel,
   'license-plate': Hash,
-  'cookie-consent': Cookie,
 };
 
 interface EmbeddedToolFrameProps {

@@ -206,6 +206,7 @@ const App: React.FC = () => {
   );
   const [transportListMode, setTransportListMode] = useState<'hire' | 'sale'>('hire');
   const [hotelRegInitialMode, setHotelRegInitialMode] = useState<'landing' | 'command-center'>('landing');
+  const [hotelRegMode, setHotelRegMode] = useState<'landing' | 'wizard' | 'submitted' | 'command-center'>('landing');
   const [filters, setFilters] = useState<SearchFilters>(initialFilters);
   const allPropertiesRef = useRef<Property[]>([]);
 
@@ -282,6 +283,7 @@ const App: React.FC = () => {
     const didChangePage = page !== targetPage;
     if (targetPage !== 'hotel-registration') {
       setHotelRegInitialMode('landing');
+      setHotelRegMode('landing');
     }
     setPage(targetPage);
 
@@ -2154,6 +2156,7 @@ const App: React.FC = () => {
               onOpenSuperAdmin={() => setIsSuperAdminLoggedIn(true)}
               onOpenHotelCommandCenter={() => {
                 setHotelRegInitialMode('command-center');
+                setHotelRegMode('command-center');
                 navigateToPage('hotel-registration');
               }}
               tourRequests={tourRequests}
@@ -2220,6 +2223,7 @@ const App: React.FC = () => {
           return (
             <HotelRegistrationPage
               initialMode={hotelRegInitialMode}
+              onModeChange={setHotelRegMode}
               onBack={() => scrollToSection('home')}
               onSignInClick={() => openAuthPage('login')}
               onPublishHotel={(stayProfile, propertyRecord) => {
@@ -2688,6 +2692,10 @@ const App: React.FC = () => {
   };
 
   const isPublicMaintenanceActive = settings.maintenanceMode && !isSuperAdminLoggedIn && page !== 'auth';
+  const isDashboardWorkspace =
+    isSuperAdminLoggedIn ||
+    ['dashboard', 'seeker-dashboard', 'agent-platform', 'investor-platform'].includes(page) ||
+    (page === 'hotel-registration' && hotelRegMode === 'command-center');
 
   return (
     <GoogleMapsProvider>
@@ -2737,7 +2745,7 @@ const App: React.FC = () => {
         </Suspense>
       )}
 
-      {settings.announcementBanner.enabled && !isSuperAdminLoggedIn && page !== 'auth' && !settings.maintenanceMode && (
+      {settings.announcementBanner.enabled && !isDashboardWorkspace && page !== 'auth' && !settings.maintenanceMode && (
         <div className="bg-[#0B1F1A] text-white border-b border-emerald-900 px-4 sm:px-6 lg:px-10 py-2.5 flex flex-wrap items-center justify-center gap-3 text-xs">
           <span className="font-medium text-slate-200">{settings.announcementBanner.text}</span>
           {settings.announcementBanner.ctaLabel && (
@@ -2776,63 +2784,65 @@ const App: React.FC = () => {
         </main>
       ) : (
         <>
-          <Header
-            currentUser={currentUser}
-            notifications={notificationsWithReadStatus}
-            readNotificationIds={readNotificationIds}
-            onLoginClick={() => openAuthPage('login')}
-            onSignUpClick={() => navigateToPage('pricing')}
-            onDashboardClick={() => openDashboardPage('dashboard')}
-            onListPropertyClick={handleListPropertyClick}
-            onNotificationClick={handleNotificationClick}
-            onMarkAllNotificationsAsRead={handleMarkAllAsRead}
-            onHomeClick={() => scrollToSection('home')}
-            onAboutClick={() => scrollToSection('about', 'about')}
-            onServicesClick={() => scrollToSection('services', 'services')}
-            onContactClick={() => scrollToSection('contact', 'contact')}
-            onBuyClick={() => {
-              handleFilterChange('mode', 'buy');
-              handleFilterChange('listingType', ListingType.SALE);
-              scrollToSection('home', 'all-listings');
-            }}
-            onRentClick={() => {
-              handleFilterChange('mode', 'rent');
-              handleFilterChange('listingType', ListingType.RENT);
-              scrollToSection('home', 'all-listings');
-            }}
-            onStayClick={() => scrollToSection('book-a-stay')}
-            onTransportClick={() => scrollToSection('rent-a-car')}
-            onWellnessClick={() => scrollToSection('find-wellness')}
-            onFlightsClick={() => scrollToSection('book-flights')}
-            onInvestClick={() => {
-              handleFilterChange('mode', 'invest');
-              handleFilterChange('listingType', ListingType.FOR_INVESTMENT);
-              scrollToSection('home', 'all-listings');
-            }}
-            onSellClick={handleListPropertyClick}
-            onDevelopClick={() => {
-              handleFilterChange('propertyType', PropertyType.IN_CONSTRUCTION);
-              scrollToSection('home', 'all-listings');
-            }}
-            onExploreClick={() => scrollToSection('home', 'explore-africa')}
-            onNeighborhoodsClick={() => handleOpenNeighborhoodExplorer()}
-            onFindProClick={() => handleOpenProviderServices('All')}
-            onHotelRegisterClick={() => scrollToSection('hotel-registration')}
-            onPricingClick={() => scrollToSection('pricing')}
-            savedCount={savedPropertyIds.size}
-            onSavedClick={() => {
-              setActiveTab('saved');
-              scrollToSection('home', 'all-listings');
-            }}
-            canOpenSuperAdmin={isSuperAdminSession}
-            onOpenSuperAdmin={() => setIsSuperAdminLoggedIn(true)}
-          />
+          {!isDashboardWorkspace && (
+            <Header
+              currentUser={currentUser}
+              notifications={notificationsWithReadStatus}
+              readNotificationIds={readNotificationIds}
+              onLoginClick={() => openAuthPage('login')}
+              onSignUpClick={() => navigateToPage('pricing')}
+              onDashboardClick={() => openDashboardPage('dashboard')}
+              onListPropertyClick={handleListPropertyClick}
+              onNotificationClick={handleNotificationClick}
+              onMarkAllNotificationsAsRead={handleMarkAllAsRead}
+              onHomeClick={() => scrollToSection('home')}
+              onAboutClick={() => scrollToSection('about', 'about')}
+              onServicesClick={() => scrollToSection('services', 'services')}
+              onContactClick={() => scrollToSection('contact', 'contact')}
+              onBuyClick={() => {
+                handleFilterChange('mode', 'buy');
+                handleFilterChange('listingType', ListingType.SALE);
+                scrollToSection('home', 'all-listings');
+              }}
+              onRentClick={() => {
+                handleFilterChange('mode', 'rent');
+                handleFilterChange('listingType', ListingType.RENT);
+                scrollToSection('home', 'all-listings');
+              }}
+              onStayClick={() => scrollToSection('book-a-stay')}
+              onTransportClick={() => scrollToSection('rent-a-car')}
+              onWellnessClick={() => scrollToSection('find-wellness')}
+              onFlightsClick={() => scrollToSection('book-flights')}
+              onInvestClick={() => {
+                handleFilterChange('mode', 'invest');
+                handleFilterChange('listingType', ListingType.FOR_INVESTMENT);
+                scrollToSection('home', 'all-listings');
+              }}
+              onSellClick={handleListPropertyClick}
+              onDevelopClick={() => {
+                handleFilterChange('propertyType', PropertyType.IN_CONSTRUCTION);
+                scrollToSection('home', 'all-listings');
+              }}
+              onExploreClick={() => scrollToSection('home', 'explore-africa')}
+              onNeighborhoodsClick={() => handleOpenNeighborhoodExplorer()}
+              onFindProClick={() => handleOpenProviderServices('All')}
+              onHotelRegisterClick={() => scrollToSection('hotel-registration')}
+              onPricingClick={() => scrollToSection('pricing')}
+              savedCount={savedPropertyIds.size}
+              onSavedClick={() => {
+                setActiveTab('saved');
+                scrollToSection('home', 'all-listings');
+              }}
+              canOpenSuperAdmin={isSuperAdminSession}
+              onOpenSuperAdmin={() => setIsSuperAdminLoggedIn(true)}
+            />
+          )}
           <main className="flex-grow">
             <Suspense fallback={<RouteLoadingFallback />}>
               {renderPage()}
             </Suspense>
           </main>
-          {page !== 'auth' && !['dashboard', 'seeker-dashboard', 'agent-platform', 'investor-platform'].includes(page) && (
+          {page !== 'auth' && !isDashboardWorkspace && (
             <Footer 
               onAboutClick={() => scrollToSection('about', 'about')}
               onContactClick={() => scrollToSection('contact', 'contact')}

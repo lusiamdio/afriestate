@@ -262,7 +262,7 @@ const DashboardPortalPage: React.FC<DashboardPortalPageProps> = (props) => {
   };
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] w-full flex flex-col bg-slate-50 dark:bg-slate-950">
+    <div className="min-h-screen w-full flex flex-col bg-slate-50 dark:bg-slate-950">
       {/* Executive Full-Page Platform Header Strip */}
       <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 lg:px-8 py-3.5">
         <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-4">

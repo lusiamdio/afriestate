@@ -446,7 +446,7 @@ export const publishCarRental = async (
             currency: payload.currency,
             description: payload.description,
             images: resolvedImages,
-            status: 'pending',
+            status: 'pending_review',
         }]);
         if (error) {
             handleError(error, 'persisting vehicle listing');
@@ -548,7 +548,7 @@ export const publishWellnessService = async (
             user_id: currentUser.username || currentUser.id,
             ...payload,
             images: resolvedImages,
-            status: 'pending',
+            status: 'pending_review',
         }]);
     } catch {
         // Proceed with unified synced store
@@ -630,7 +630,7 @@ export const publishAccommodationService = async (
             owner_id: currentUser.id,
             ...payload,
             images: [imgUrl],
-            status: 'pending',
+            status: 'pending_review',
         });
     } catch {
         // Proceed with unified store
@@ -1374,18 +1374,88 @@ export const addInvestmentRequest = async (username: string, requestDetails: str
     } catch(e) { return { ...optimistic, id: `ir_${Date.now()}` } as any; }
 };
 
-export const getInvestorReturns = () => {
-    return [
-        { id: 'div1', propertyId: '12', propertyTitle: 'Luxury Hotel Development', date: '2023-10-01', amount: 12500, type: 'Dividend' },
-        { id: 'div2', propertyId: '13', propertyTitle: 'Downtown Office Block', date: '2023-10-01', amount: 8200, type: 'Dividend' },
-    ];
+export interface InvestorDistributionRecord {
+    id: string;
+    propertyId: string;
+    propertyTitle: string;
+    date: string;
+    amount: number;
+    type: string;
+}
+
+export interface InvestorVaultDocument {
+    id: string;
+    name: string;
+    type: string;
+    date: string;
+    url: string;
+}
+
+export const getInvestorReturns = async (username?: string): Promise<InvestorDistributionRecord[]> => {
+    if (!isSupabaseConfigured || !username) {
+        return [];
+    }
+    try {
+        const [{ data: settlements }, { data: escrows }] = await Promise.all([
+            supabase
+                .from('payment_settlements')
+                .select('id, item_id, item_title, booking_category, amount, settled_at, created_at, status')
+                .eq('customer_email', username)
+                .eq('status', 'Settled')
+                .order('settled_at', { ascending: false })
+                .limit(50),
+            supabase
+                .from('escrow_transactions')
+                .select('id, reference, property_title, amount_zar, created_at, status')
+                .or(`buyer_username.eq.${username},recipient_name.eq.${username}`)
+                .eq('status', 'Completed')
+                .order('created_at', { ascending: false })
+                .limit(50),
+        ]);
+
+        const entries: InvestorDistributionRecord[] = [];
+        if (Array.isArray(settlements)) {
+            for (const row of settlements) {
+                if (row.booking_category === 'distributions' || row.booking_category === 'investment') {
+                    entries.push({
+                        id: String(row.id),
+                        propertyId: String(row.item_id || row.id),
+                        propertyTitle: row.item_title || 'Portfolio Distribution',
+                        date: String(row.settled_at || row.created_at || new Date().toISOString()),
+                        amount: Number(row.amount) || 0,
+                        type: 'Distribution',
+                    });
+                }
+            }
+        }
+        if (Array.isArray(escrows)) {
+            for (const row of escrows) {
+                entries.push({
+                    id: `esc_${row.id}`,
+                    propertyId: String(row.reference || row.id),
+                    propertyTitle: row.property_title || 'Escrow Settlement',
+                    date: String(row.created_at || new Date().toISOString()),
+                    amount: Number(row.amount_zar) || 0,
+                    type: 'Escrow Payout',
+                });
+            }
+        }
+        return entries;
+    } catch {
+        return [];
+    }
 };
 
-export const getInvestorDocuments = () => {
-    return [
-        { id: 'doc1', name: 'Contract - Hotel Development.pdf', type: 'Contract', date: '2022-01-15', url: '#' },
-        { id: 'doc2', name: 'Q3 2023 Portfolio Statement.pdf', type: 'Statement', date: '2023-10-05', url: '#' },
-    ];
+export const getInvestorDocuments = async (username?: string): Promise<InvestorVaultDocument[]> => {
+    if (!username) return [];
+    const docs = await getUserDocuments(username);
+    return docs.map((d) => ({
+        id: d.id,
+        name: d.name,
+        type: d.type === 'pdf' ? 'Contract / PDF' : d.type === 'image' ? 'Deed Image' : 'Statement',
+        date: new Date(d.uploadDate || Date.now()).toISOString(),
+        url: d.url || '',
+    }));
 };
 
 const docCryptoKeyForUser = (username: string) =>
@@ -1466,7 +1536,7 @@ export const addUserDocument = async (username: string, file: File): Promise<Use
         : 'doc';
 
     const newDoc = {
-        user_id: authUserId,
+        owner_id: authUserId,
         name: sanitizeText(file.name, 140),
         type: docType,
         upload_date: Date.now(),
@@ -1780,7 +1850,67 @@ export const saveHotelRegistration = async (payload: HotelRegistrationPayload): 
 };
 
 export const getHotelRegistrations = async (): Promise<HotelRegistrationPayload[]> => {
-    return readLocalJson<HotelRegistrationPayload[]>(HOTEL_REGISTRATIONS_KEY, []);
+    const local = readLocalJson<HotelRegistrationPayload[]>(HOTEL_REGISTRATIONS_KEY, []);
+    if (!isSupabaseConfigured) {
+        return local;
+    }
+    try {
+        const [{ data: hotels, error }, { data: rooms }] = await Promise.all([
+            supabase.from('hotel_registrations').select('*').order('created_at', { ascending: false }).limit(50),
+            supabase.from('hotel_rooms').select('*').limit(300),
+        ]);
+        if (error || !Array.isArray(hotels)) {
+            return local;
+        }
+        const roomsByHotel = new Map<string, HotelRegistrationPayload['rooms']>();
+        if (Array.isArray(rooms)) {
+            for (const r of rooms) {
+                const hid = String(r.hotel_id || '');
+                const list = roomsByHotel.get(hid) || [];
+                list.push({
+                    id: String(r.id),
+                    name: r.name || 'Suite',
+                    category: r.category || 'Standard',
+                    bedConfig: r.bed_config || 'King Bed',
+                    maxAdults: Number(r.max_adults) || 2,
+                    maxChildren: Number(r.max_children) || 0,
+                    sizeSqm: Number(r.size_sqm) || 32,
+                    viewType: r.view_type || 'City View',
+                    availableCount: Number(r.available_count) || 1,
+                    baseRate: Number(r.base_rate) || 0,
+                    amenities: Array.isArray(r.amenities) ? r.amenities : [],
+                });
+                roomsByHotel.set(hid, list);
+            }
+        }
+        return hotels.map((h: any) => ({
+            id: String(h.id),
+            hotelName: h.hotel_name || '',
+            hotelType: h.hotel_type || 'Hotel',
+            starRating: Number(h.star_rating) || 4,
+            companyName: h.company_name || '',
+            tradingName: h.trading_name || '',
+            businessEmail: h.business_email || '',
+            phone: h.phone || '',
+            country: h.country || '',
+            province: h.province || '',
+            city: h.city || '',
+            district: h.district || '',
+            street: h.street || '',
+            postal: h.postal || '',
+            baseCurrency: h.base_currency || 'ZAR',
+            checkInTime: h.check_in_time || '14:00',
+            checkOutTime: h.check_out_time || '11:00',
+            cancellationPolicy: h.cancellation_policy || 'Flexible',
+            galleryImages: Array.isArray(h.gallery_images) ? h.gallery_images : [],
+            amenities: Array.isArray(h.amenities) ? h.amenities : [],
+            rooms: roomsByHotel.get(String(h.id)) || [],
+            integritySignature: h.integrity_signature || '',
+            status: h.status || 'Submitted',
+        }));
+    } catch {
+        return local;
+    }
 };
 
 // --- Super Admin Live Database Hydration & RPC Sync Helpers ---

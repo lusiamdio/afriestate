@@ -35,6 +35,7 @@ interface HotelRegistrationPageProps {
   onPublishHotel?: (stayProfile: StayPropertyProfile, propertyRecord: Property) => void;
   onViewLiveStays?: () => void;
   initialMode?: ViewMode;
+  onModeChange?: (mode: ViewMode) => void;
 }
 
 type ViewMode = 'landing' | 'wizard' | 'submitted' | 'command-center';
@@ -186,6 +187,7 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
   onPublishHotel,
   onViewLiveStays,
   initialMode,
+  onModeChange,
 }) => {
   const { addToast } = useToast();
   const { currentUser } = usePlatformState();
@@ -205,6 +207,9 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
   useEffect(() => {
     if (initialMode) setMode(initialMode);
   }, [initialMode]);
+  useEffect(() => {
+    onModeChange?.(mode);
+  }, [mode, onModeChange]);
   const [stage, setStage] = useState<number>(savedDraft?.stage || 1);
 
   // Stage 1 State

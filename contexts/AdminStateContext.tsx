@@ -642,80 +642,21 @@ export const AdminStateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     channelRef.current = channel;
 
     channel
-      .on('broadcast', { event: 'admin-action' }, ({ payload }) => {
+      .on('broadcast', { event: 'admin-action' }, async ({ payload }) => {
         const actionPayload = payload as AdminActionPayload;
-        setLastAction(actionPayload);
-
-        // Apply incoming cross-client governance state deltas only when verified remotely via DB/admin broadcast
-        if (actionPayload?.senderClientId && actionPayload.senderClientId !== clientIdRef.current) {
-          if (actionPayload.type === 'settings_updated' && actionPayload.data) {
-            const partial = actionPayload.data as Partial<PlatformSettings>;
-            setGovernance((prev) => ({
-              ...prev,
-              settings: {
-                ...prev.settings,
-                ...partial,
-                announcementBanner: partial.announcementBanner
-                  ? { ...prev.settings.announcementBanner, ...partial.announcementBanner }
-                  : prev.settings.announcementBanner,
-                commissionRates: partial.commissionRates
-                  ? { ...prev.settings.commissionRates, ...partial.commissionRates }
-                  : prev.settings.commissionRates,
-                featureFlags: partial.featureFlags
-                  ? { ...prev.settings.featureFlags, ...partial.featureFlags }
-                  : prev.settings.featureFlags,
-                securityPolicies: partial.securityPolicies
-                  ? { ...prev.settings.securityPolicies, ...partial.securityPolicies }
-                  : prev.settings.securityPolicies,
-                updatedAt: Date.now(),
-              },
-            }));
-            window.dispatchEvent(
-              new CustomEvent('afriestate-admin-localization-sync', {
-                detail: {
-                  defaultCurrency: partial.defaultCurrency,
-                  defaultLanguage: partial.defaultLanguage,
-                },
-              })
-            );
-          } else if (actionPayload.type === 'settings_reset') {
-            setGovernance(DEFAULT_GOVERNANCE_STATE);
-          } else if (actionPayload.type === 'role_policy_updated' && actionPayload.data?.roleKey) {
-            const { roleKey, patch } = actionPayload.data as {
-              roleKey: SovereignRoleKey;
-              patch: Partial<RoleGovernanceConfig>;
-            };
-            setGovernance((prev) => {
-              const existing = prev.roleControls[roleKey];
-              if (!existing) return prev;
-              return {
-                ...prev,
-                roleControls: {
-                  ...prev.roleControls,
-                  [roleKey]: { ...existing, ...patch },
-                },
-              };
-            });
-          } else if (actionPayload.type === 'country_config_updated' && actionPayload.data?.code) {
-            const { code, patch } = actionPayload.data as {
-              code: string;
-              patch: Partial<CountryGovernanceConfig>;
-            };
-            setGovernance((prev) => ({
-              ...prev,
-              countryConfigs: prev.countryConfigs.map((c) => (c.code === code ? { ...c, ...patch } : c)),
-            }));
-          } else if (actionPayload.type === 'listing_override_updated' && actionPayload.data?.id) {
-            const override = actionPayload.data as Omit<ListingOverrideRecord, 'updatedAt'>;
-            setGovernance((prev) => {
-              const existing = prev.listingOverrides[override.id] || { id: override.id, updatedAt: Date.now() };
-              const merged = { ...existing, ...override, updatedAt: Date.now() };
-              return {
-                ...prev,
-                listingOverrides: { ...prev.listingOverrides, [override.id]: merged },
-              };
-            });
+        if (!actionPayload?.senderClientId || actionPayload.senderClientId === clientIdRef.current) {
+          return;
+        }
+        // Never apply governance mutations from unauthenticated realtime broadcast payloads directly.
+        // Treat incoming broadcast events purely as cache-invalidation signals and re-hydrate from the server.
+        try {
+          const res = await fetchJsonStrict<{ ok?: boolean; governance?: any }>('/api/governance/public');
+          if (active && res?.governance) {
+            hydrateFromRemoteRow(res.governance);
+            setLastAction(actionPayload);
           }
+        } catch {
+          // Ignore stale/offline broadcast notifications safely
         }
       })
       .on(

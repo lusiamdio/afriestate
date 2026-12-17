@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { User } from '../../../types';
-import { getInvestorDocuments } from '../../../lib/data';
+import { getInvestorDocuments, type InvestorVaultDocument } from '../../../lib/data';
+import { isSafeExternalHref } from '../../../lib/security';
 import { DocumentTextIcon } from '../../icons/ActionIcons';
 import { DownloadIcon } from '../../icons/AgentDashboardIcons';
 import { useToast } from '../../../contexts/ToastContext';
@@ -10,10 +11,35 @@ interface InvestorDocumentsProps {
   user: User;
 }
 
-const InvestorDocuments: React.FC<InvestorDocumentsProps> = () => {
-  const documents = useMemo(() => getInvestorDocuments(), []);
+const InvestorDocuments: React.FC<InvestorDocumentsProps> = ({ user }) => {
+  const [documents, setDocuments] = useState<InvestorVaultDocument[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
   const [filterType, setFilterType] = useState<string>('All');
   const { addToast } = useToast();
+
+  useEffect(() => {
+    let cancelled = false;
+    setIsLoading(true);
+    getInvestorDocuments(user.email || user.username)
+      .then((docs) => {
+        if (!cancelled) {
+          setDocuments(docs);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDocuments([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user.email, user.username]);
 
   const types = useMemo(() => ['All', ...Array.from(new Set(documents.map((d) => d.type)))], [documents]);
 
@@ -22,16 +48,18 @@ const InvestorDocuments: React.FC<InvestorDocumentsProps> = () => {
     return documents.filter((d) => d.type === filterType);
   }, [documents, filterType]);
 
-  const handleDownload = (docName: string) => {
-    const content = `AfriEstate Investor Vault Document\nDocument: ${docName}\nGenerated: ${new Date().toISOString()}\nStatus: Verified Copy`;
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
+  const handleDownload = (doc: InvestorVaultDocument) => {
+    if (!doc.url || !isSafeExternalHref(doc.url)) {
+      addToast(`"${doc.name}" does not have a verified signed download URL yet.`, 'info');
+      return;
+    }
     const link = document.createElement('a');
-    link.href = url;
-    link.download = `${docName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.txt`;
+    link.href = doc.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.download = doc.name.toLowerCase().replace(/[^a-z0-9.]+/g, '-');
     link.click();
-    URL.revokeObjectURL(url);
-    addToast(`Downloaded "${docName}"`, 'success');
+    addToast(`Opening "${doc.name}"`, 'success');
   };
 
   return (
@@ -87,7 +115,7 @@ const InvestorDocuments: React.FC<InvestorDocumentsProps> = () => {
                   </td>
                   <td className="px-5 py-3.5 text-right">
                     <button
-                      onClick={() => handleDownload(doc.name)}
+                      onClick={() => handleDownload(doc)}
                       className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F2D25] dark:text-emerald-400 hover:underline whitespace-nowrap"
                     >
                       <DownloadIcon className="w-4 h-4" /> Download
@@ -98,9 +126,16 @@ const InvestorDocuments: React.FC<InvestorDocumentsProps> = () => {
             </tbody>
           </table>
         </div>
-        {filteredDocs.length === 0 && (
+        {isLoading && (
           <p className="text-center text-sm text-slate-500 dark:text-slate-400 py-10">
-            No documents match the selected classification.
+            Loading investor vault documents...
+          </p>
+        )}
+        {!isLoading && filteredDocs.length === 0 && (
+          <p className="text-center text-sm text-slate-500 dark:text-slate-400 py-10">
+            {documents.length === 0
+              ? 'No verified vault documents uploaded yet.'
+              : 'No documents match the selected classification.'}
           </p>
         )}
       </div>

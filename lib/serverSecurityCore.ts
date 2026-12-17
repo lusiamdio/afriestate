@@ -5,6 +5,7 @@ export const ALLOWED_OPENROUTER_MODELS = new Set([
   'openai/gpt-4o',
   'anthropic/claude-3.5-sonnet',
   'meta-llama/llama-3.3-70b-instruct',
+  'openrouter/free',
 ]);
 
 export const ALLOWED_ALTERNATIVE_AI_MODELS = new Set([
@@ -13,6 +14,22 @@ export const ALLOWED_ALTERNATIVE_AI_MODELS = new Set([
   'gpt-6-luna',
   'o3-mini',
   'deepseek-chat',
+]);
+
+export const ALLOWED_OPENAI_MODELS = new Set([
+  'gpt-4o-mini',
+  'gpt-4o',
+  'gpt-4.1-mini',
+  'gpt-4.1',
+  'o3-mini',
+  'o4-mini',
+  'gpt-6-luna',
+]);
+
+export const ALLOWED_VIDEO_MODELS = new Set([
+  'veo-3.1-fast-generate-preview',
+  'veo-3.1-generate-preview',
+  'veo-2.0-generate-001',
 ]);
 
 export function mapOpenRouterModel(
@@ -47,6 +64,44 @@ export function mapOpenRouterModel(
     return 'gpt-4o';
   }
   return 'gpt-4o-mini';
+}
+
+export function mapOpenAiModel(modelName?: string, envDefaultModel?: string): string {
+  const requested = String(modelName || '').trim();
+  if (ALLOWED_OPENAI_MODELS.has(requested)) {
+    return requested;
+  }
+  const envDefault = String(envDefaultModel || '').trim();
+  if (envDefault && ALLOWED_OPENAI_MODELS.has(envDefault)) {
+    return envDefault;
+  }
+  const lower = requested.toLowerCase();
+  if (lower.includes('argon') || lower.includes('pro') || lower.includes('carbon')) {
+    return 'gpt-4o';
+  }
+  return 'gpt-4o-mini';
+}
+
+export function mapVideoModel(modelName?: string): string {
+  const requested = String(modelName || '').trim();
+  if (ALLOWED_VIDEO_MODELS.has(requested)) {
+    return requested;
+  }
+  return 'veo-3.1-fast-generate-preview';
+}
+
+export function isVerifiedSuperAdminProfile(
+  profile: { role?: string; status?: string } | null,
+  appMetadataRole?: unknown
+): boolean {
+  if (profile) {
+    const normalizedStatus = String(profile.status || '').toLowerCase();
+    if (normalizedStatus === 'suspended' || normalizedStatus === 'restricted') {
+      return false;
+    }
+    return String(profile.role || '').toLowerCase() === 'super_admin';
+  }
+  return String(appMetadataRole || '').toLowerCase() === 'super_admin';
 }
 
 export const STAY_ROOM_RATE_CATALOG: Record<

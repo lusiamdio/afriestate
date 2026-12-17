@@ -1,6 +1,6 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { User } from '../../../types';
-import { getInvestorReturns } from '../../../lib/data';
+import { getInvestorReturns, type InvestorDistributionRecord } from '../../../lib/data';
 import { BanknotesIcon, ChartBarIcon } from '../../icons/ActionIcons';
 import { ArrowDownTrayIcon } from '@heroicons/react/24/outline';
 import { useCurrency } from '../../../contexts/CurrencyContext';
@@ -10,10 +10,35 @@ interface InvestorReturnsProps {
   user: User;
 }
 
-const InvestorReturns: React.FC<InvestorReturnsProps> = () => {
+const InvestorReturns: React.FC<InvestorReturnsProps> = ({ user }) => {
   const { formatCurrency } = useCurrency();
   const { addToast } = useToast();
-  const returnsData = useMemo(() => getInvestorReturns(), []);
+  const [returnsData, setReturnsData] = useState<InvestorDistributionRecord[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    setIsLoading(true);
+    getInvestorReturns(user.email || user.username)
+      .then((records) => {
+        if (!cancelled) {
+          setReturnsData(records);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setReturnsData([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user.email, user.username]);
 
   const totals = useMemo(() => {
     const total = returnsData.reduce((sum, item) => sum + item.amount, 0);
@@ -25,6 +50,10 @@ const InvestorReturns: React.FC<InvestorReturnsProps> = () => {
   }, [returnsData]);
 
   const handleExportLedger = () => {
+    if (returnsData.length === 0) {
+      addToast('No recorded distribution entries to export yet.', 'info');
+      return;
+    }
     const rows = [
       ['Date', 'Property', 'Distribution Type', 'Amount'],
       ...returnsData.map((r) => [r.date, `"${r.propertyTitle}"`, r.type, String(r.amount)]),
@@ -52,7 +81,8 @@ const InvestorReturns: React.FC<InvestorReturnsProps> = () => {
         </div>
         <button
           onClick={handleExportLedger}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors self-start sm:self-auto whitespace-nowrap"
+          disabled={returnsData.length === 0}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors self-start sm:self-auto whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <ArrowDownTrayIcon className="w-4 h-4" />
           Download Ledger

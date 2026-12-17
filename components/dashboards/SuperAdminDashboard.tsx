@@ -2976,9 +2976,9 @@ export default function SuperAdminDashboard({
                   </div>
 
                   <WidgetTabGroup
-                    title="Public Compliance & Consent Banner Configuration"
-                    subtitle="Generate and preview GDPR/POPIA-compliant cookie consent banners and validate public announcement target URLs."
-                    toolIds={['cookie-consent', 'validate-url']}
+                    title="Public Announcement Target URL Validation"
+                    subtitle="Validate public announcement target URLs and partner redirect links before publishing."
+                    toolIds={['validate-url']}
                   />
                 </div>
               )}

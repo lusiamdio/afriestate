@@ -10,9 +10,11 @@ import {
   ShieldCheckIcon,
 } from '@heroicons/react/24/outline';
 import { fetchJsonStrict } from '../../lib/http';
+import { confirmStripeCardCheckout } from '../../lib/stripeClient';
 import { validateVisaCardPav } from '../../lib/banking';
 import { validateCreditCard } from '../../lib/security';
 import { WidgetTabGroup } from '../widgets/EmbeddedWidgetToolkit';
+import StripeCardInput, { type StripeCardHandle } from './StripeCardInput';
 
 export type AllowedSettlementCategory = 'flight' | 'short-stay' | 'car-hire';
 
@@ -88,6 +90,23 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
   const [receipt, setReceipt] = useState<SettlementReceipt | null>(null);
   const [copiedRef, setCopiedRef] = useState<boolean>(false);
   const [showValidators, setShowValidators] = useState<boolean>(false);
+  const [stripeState, setStripeState] = useState<{
+    loading: boolean;
+    elementsReady: boolean;
+    stripeConfigured: boolean;
+    mode: 'live' | 'test' | 'unconfigured';
+    complete: boolean;
+    error: string | null;
+    handle: StripeCardHandle | null;
+  }>({
+    loading: true,
+    elementsReady: false,
+    stripeConfigured: false,
+    mode: 'unconfigured',
+    complete: false,
+    error: null,
+    handle: null,
+  });
 
   const handleSettleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -103,9 +122,18 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
       return;
     }
 
+    const useStripeElements = paymentMethod === 'Card' && stripeState.elementsReady && stripeState.handle;
+    const useStripeHostedFallback =
+      paymentMethod === 'Card' && stripeState.stripeConfigured && !stripeState.elementsReady;
+
+    if (useStripeElements && (!stripeState.complete || stripeState.error)) {
+      setErrorMsg(stripeState.error || 'Please complete your card number, expiry, and CVC in the Stripe card field.');
+      return;
+    }
+
     let cardBrand: string | undefined;
     let cardLast4: string | undefined;
-    if (paymentMethod === 'Card') {
+    if (paymentMethod === 'Card' && !useStripeElements && !useStripeHostedFallback) {
       const digits = cardNumber.replace(/\D/g, '');
       const cleanExpiry = cardExpiry.trim();
       const cleanCvv = cardCvv.replace(/\D/g, '');
@@ -133,8 +161,51 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
 
     setIsSettling(true);
     try {
+      if (useStripeHostedFallback) {
+        const sessionRes = await fetchJsonStrict<{ ok: boolean; checkoutUrl: string | null }>(
+          '/api/payments/stripe/create-checkout-session',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            timeoutMs: 25000,
+            body: JSON.stringify({
+              bookingCategory,
+              itemId,
+              itemTitle,
+              amount: amountZar,
+              currency: currencyCode,
+              customerName: customerName.trim(),
+              customerEmail: customerEmail.trim().toLowerCase(),
+              metadata,
+            }),
+          }
+        );
+        if (sessionRes.checkoutUrl) {
+          window.location.assign(sessionRes.checkoutUrl);
+          return;
+        }
+        throw new Error('Stripe did not return a hosted checkout URL.');
+      }
+
+      let stripePaymentToken: string | undefined;
+      if (useStripeElements && stripeState.handle) {
+        const confirmed = await confirmStripeCardCheckout({
+          stripe: stripeState.handle.stripe,
+          cardElement: stripeState.handle.cardElement,
+          bookingCategory,
+          itemId,
+          itemTitle,
+          amount: amountZar,
+          currency: currencyCode,
+          customerName: customerName.trim(),
+          customerEmail: customerEmail.trim().toLowerCase(),
+          metadata,
+        });
+        stripePaymentToken = confirmed.paymentIntentId;
+      }
+
       let pavMeta: Record<string, string | undefined> = {};
-      if (paymentMethod === 'Card' && cardLast4) {
+      if (paymentMethod === 'Card' && !stripePaymentToken && cardLast4) {
         const pavValidation = await validateVisaCardPav({
           cardLast4,
           cardBrand,
@@ -163,9 +234,11 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
           customerName: customerName.trim(),
           customerEmail: customerEmail.trim().toLowerCase(),
           paymentDetails: {
+            provider: stripePaymentToken ? 'stripe' : undefined,
+            paymentToken: stripePaymentToken,
             cardLast4,
             cardBrand,
-            cardExpiry: paymentMethod === 'Card' ? cardExpiry.trim() : undefined,
+            cardExpiry: paymentMethod === 'Card' && !stripePaymentToken ? cardExpiry.trim() : undefined,
             mobileMoneyPhone: paymentMethod.includes('Mobile Money') ? mobileMoneyPhone.trim() : undefined,
             bankSelected: paymentMethod === 'Direct Bank EFT' ? bankSelected : undefined,
           },
@@ -360,54 +433,71 @@ export const PaymentSettlementPanel: React.FC<PaymentSettlementPanelProps> = ({
         <div className="space-y-2.5 p-3.5 rounded-xl bg-[#F8F7F3] dark:bg-slate-800/70 border border-[#E4E1D9] dark:border-slate-700">
           <div className="flex items-center justify-between gap-2 pb-1">
             <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-              Visa Checkout &amp; Direct Settlement Enabled
+              {stripeState.elementsReady
+                ? 'Stripe Elements & Visa Secure Checkout'
+                : stripeState.stripeConfigured
+                ? 'Stripe Hosted Checkout Enabled'
+                : 'Visa Checkout & Direct Settlement Enabled'}
             </span>
             <span className="px-2 py-0.5 rounded bg-[#1434CB] text-white text-[10px] font-bold tracking-wider uppercase">
               VISA Supported
             </span>
           </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-              Card Number
-            </label>
-            <input
-              type="text"
-              required
-              value={cardNumber}
-              onChange={(e) => setCardNumber(e.target.value)}
-              placeholder="4532 8910 2345 1234"
-              className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-700 text-xs font-mono"
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-2.5">
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                Expiry Date
-              </label>
-              <input
-                type="text"
-                required
-                value={cardExpiry}
-                onChange={(e) => setCardExpiry(e.target.value)}
-                placeholder="MM/YY"
-                className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-700 text-xs font-mono"
-              />
+
+          <StripeCardInput onStatusChange={setStripeState} />
+
+          {!stripeState.loading && !stripeState.elementsReady && stripeState.stripeConfigured && (
+            <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
+              You will be redirected cleanly to Stripe&apos;s encrypted checkout page to complete card authorization and return with a verified booking receipt.
             </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                CVV / CVC
-              </label>
-              <input
-                type="password"
-                required
-                maxLength={4}
-                value={cardCvv}
-                onChange={(e) => setCardCvv(e.target.value)}
-                placeholder="•••"
-                className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-700 text-xs font-mono"
-              />
-            </div>
-          </div>
+          )}
+
+          {!stripeState.loading && !stripeState.elementsReady && !stripeState.stripeConfigured && (
+            <>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Card Number
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={cardNumber}
+                  onChange={(e) => setCardNumber(e.target.value)}
+                  placeholder="4532 8910 2345 1234"
+                  className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-700 text-xs font-mono"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Expiry Date
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={cardExpiry}
+                    onChange={(e) => setCardExpiry(e.target.value)}
+                    placeholder="MM/YY"
+                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-700 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    CVV / CVC
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    maxLength={4}
+                    value={cardCvv}
+                    onChange={(e) => setCardCvv(e.target.value)}
+                    placeholder="•••"
+                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-[#E4E1D9] dark:border-slate-700 text-xs font-mono"
+                  />
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
 

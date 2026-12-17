@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ALLOWED_OPENAI_MODELS,
   ALLOWED_OPENROUTER_MODELS,
+  ALLOWED_VIDEO_MODELS,
   computeAuthoritativeStayTotals,
+  isVerifiedSuperAdminProfile,
+  mapOpenAiModel,
   mapOpenRouterModel,
+  mapVideoModel,
   rejectRawCardSensitiveFields,
   resolveClientBucketIp,
 } from '../lib/serverSecurityCore.ts';
@@ -12,6 +17,8 @@ import { escapeCsvCell, sanitizeSafeUrl } from '../lib/security.ts';
 test('mapOpenRouterModel strictly allowlists model IDs and rejects arbitrary slash models', () => {
   assert.equal(mapOpenRouterModel('google/gemini-2.5-pro', 'openrouter'), 'google/gemini-2.5-pro');
   assert.equal(mapOpenRouterModel('anthropic/claude-3.5-sonnet', 'openrouter'), 'anthropic/claude-3.5-sonnet');
+  assert.equal(ALLOWED_OPENROUTER_MODELS.has('openrouter/free'), true);
+  assert.equal(mapOpenRouterModel('openrouter/free', 'openrouter'), 'openrouter/free');
 
   const untrusted = mapOpenRouterModel('attacker-org/expensive-private-model', 'openrouter');
   assert.equal(ALLOWED_OPENROUTER_MODELS.has(untrusted), true);
@@ -19,6 +26,27 @@ test('mapOpenRouterModel strictly allowlists model IDs and rejects arbitrary sla
 
   const altUntrusted = mapOpenRouterModel('custom/unlisted', 'alternative', '');
   assert.equal(altUntrusted, 'gpt-4o-mini');
+});
+
+test('mapOpenAiModel and mapVideoModel enforce strict model allowlists', () => {
+  assert.equal(mapOpenAiModel('gpt-4o'), 'gpt-4o');
+  const blockedOpenAi = mapOpenAiModel('ft:custom-unlisted-model');
+  assert.equal(ALLOWED_OPENAI_MODELS.has(blockedOpenAi), true);
+  assert.equal(blockedOpenAi, 'gpt-4o-mini');
+
+  assert.equal(mapVideoModel('veo-3.1-generate-preview'), 'veo-3.1-generate-preview');
+  const blockedVideo = mapVideoModel('sora-untrusted-model');
+  assert.equal(ALLOWED_VIDEO_MODELS.has(blockedVideo), true);
+  assert.equal(blockedVideo, 'veo-3.1-fast-generate-preview');
+});
+
+test('isVerifiedSuperAdminProfile rejects demoted, suspended, and restricted DB profiles regardless of stale JWT role', () => {
+  assert.equal(isVerifiedSuperAdminProfile({ role: 'agent', status: 'Active' }, 'super_admin'), false);
+  assert.equal(isVerifiedSuperAdminProfile({ role: 'super_admin', status: 'Suspended' }, 'super_admin'), false);
+  assert.equal(isVerifiedSuperAdminProfile({ role: 'super_admin', status: 'Restricted' }, 'super_admin'), false);
+  assert.equal(isVerifiedSuperAdminProfile({ role: 'super_admin', status: 'Active' }, 'agent'), true);
+  assert.equal(isVerifiedSuperAdminProfile(null, 'super_admin'), true);
+  assert.equal(isVerifiedSuperAdminProfile(null, 'user'), false);
 });
 
 test('computeAuthoritativeStayTotals calculates authoritative pricing independent of client input', () => {

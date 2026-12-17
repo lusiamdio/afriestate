@@ -892,12 +892,15 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
   SELECT COALESCE(
-    (auth.jwt() -> 'app_metadata' ->> 'role') = 'super_admin'
-    OR EXISTS (
+    EXISTS (
       SELECT 1 FROM public.profiles
       WHERE id = auth.uid()
         AND role = 'super_admin'
-        AND status IS DISTINCT FROM 'Suspended'
+        AND status NOT IN ('Suspended', 'Restricted')
+    )
+    OR (
+      NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = auth.uid())
+      AND (auth.jwt() -> 'app_metadata' ->> 'role') = 'super_admin'
     ),
     false
   );
@@ -916,7 +919,7 @@ AS $$
       auth.uid() IS NOT NULL
       AND NOT EXISTS (
         SELECT 1 FROM public.profiles
-        WHERE id = auth.uid() AND status = 'Suspended'
+        WHERE id = auth.uid() AND status IN ('Suspended', 'Restricted')
       )
     );
 $$;
@@ -935,7 +938,7 @@ AS $$
       AND NOT EXISTS (
         SELECT 1 FROM public.profiles
         WHERE id = auth.uid()
-          AND (status = 'Suspended' OR is_wallet_frozen = true)
+          AND (status IN ('Suspended', 'Restricted') OR is_wallet_frozen = true)
       )
     );
 $$;
@@ -953,7 +956,7 @@ AS $$
     OR EXISTS (
       SELECT 1 FROM public.profiles
       WHERE id = auth.uid()
-        AND status IS DISTINCT FROM 'Suspended'
+        AND status NOT IN ('Suspended', 'Restricted')
         AND is_wallet_frozen = false
         AND can_publish = true
     );
@@ -1001,7 +1004,7 @@ AS $$
       AND kv.status = 'Approved'
       AND (kv.expires_at IS NULL OR kv.expires_at > now())
       AND p.is_verified = true
-      AND p.status IS DISTINCT FROM 'Suspended'
+      AND p.status NOT IN ('Suspended', 'Restricted')
   );
 $$;
 
@@ -1867,7 +1870,12 @@ CREATE POLICY "agent_profiles_write_owner_or_admin" ON public.agent_profiles
 CREATE POLICY "kyc_select_owner_or_admin" ON public.kyc_verifications
   FOR SELECT USING (
     public.is_service_role() OR public.is_super_admin()
-    OR ((user_id = auth.uid() OR username = public.current_username()) AND public.is_active_account())
+    OR (
+      (user_id = auth.uid() OR username = public.current_username())
+      AND NOT EXISTS (
+        SELECT 1 FROM public.profiles WHERE id = auth.uid() AND status = 'Suspended'
+      )
+    )
   );
 CREATE POLICY "kyc_insert_owner_or_admin" ON public.kyc_verifications
   FOR INSERT WITH CHECK (

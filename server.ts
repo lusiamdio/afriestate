@@ -8,6 +8,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, type LiveServerMessage, Modality, Type } from '@google/genai';
+import Stripe from 'stripe';
 import {
   buildPagePath,
   buildSeoMetadataForRoute,
@@ -18,7 +19,10 @@ import {
 } from './lib/seoRouting.ts';
 import {
   computeAuthoritativeStayTotals,
+  isVerifiedSuperAdminProfile,
+  mapOpenAiModel as mapAllowedOpenAiModel,
   mapOpenRouterModel as mapAllowedAiModel,
+  mapVideoModel,
   rejectRawCardSensitiveFields,
   resolveClientBucketIp,
 } from './lib/serverSecurityCore.ts';
@@ -55,6 +59,7 @@ const __dirname = path.dirname(__filename);
       /^(?:AI_APIS?|AI_API_KEYS?|ALT_AI|GROQ|TOGETHER|AIML|DEEPSEEK|MISTRAL|AUTHENTICATION_KEY|AI_AUTH_KEY)/i.test(k)
     );
     const hasSecretVisa = existingEnvKeys.some((k) => /^VISA/i.test(k));
+    const hasSecretStripe = existingEnvKeys.some((k) => /^(?:VITE_)?STRIPE_/i.test(k));
     const hasSecretFlightGds = existingEnvKeys.some((k) =>
       /^(?:TRAVELOPRO_(?:HOTEL|CAR)_BASE_URL|FLIGHT_API|HOTEL_API|CAR_API)/i.test(k)
     );
@@ -97,6 +102,7 @@ const __dirname = path.dirname(__filename);
         if (hasSecretOpenAi && /^OPENAI/i.test(key)) continue;
         if (hasSecretAltAi && /^(?:AI_APIS?|AI_API_KEYS?|ALT_AI|GROQ|TOGETHER|AIML|DEEPSEEK|MISTRAL|AUTHENTICATION_KEY|AI_AUTH_KEY)/i.test(key)) continue;
         if (hasSecretVisa && /^VISA/i.test(key)) continue;
+        if (hasSecretStripe && /^(?:VITE_)?STRIPE_/i.test(key)) continue;
         if (hasSecretFlightGds && /^(?:TRAVELOPRO_(?:HOTEL|CAR)_BASE_URL|FLIGHT_API|HOTEL_API|CAR_API)/i.test(key)) continue;
         if (hasSecretOag && /^OAG_/i.test(key)) continue;
         process.env[key] = val;
@@ -244,15 +250,7 @@ async function fetchUserProfileRecord(userId: string, accessToken?: string): Pro
 async function isVerifiedSuperAdmin(user: any, accessToken?: string): Promise<boolean> {
   if (!user?.id) return false;
   const profile = await fetchUserProfileRecord(String(user.id), accessToken);
-  if (profile) {
-    if (profile.status.toLowerCase() === 'suspended' || profile.status.toLowerCase() === 'restricted') {
-      return false;
-    }
-    if (profile.role.toLowerCase() === 'super_admin') {
-      return true;
-    }
-  }
-  return String(user?.app_metadata?.role || '').toLowerCase() === 'super_admin';
+  return isVerifiedSuperAdminProfile(profile, user?.app_metadata?.role);
 }
 
 async function requireAuthenticatedUser(
@@ -413,6 +411,14 @@ function createRateLimiter(scope: string, maxRequests: number) {
   };
 }
 
+app.post(
+  '/api/payments/stripe/webhook',
+  createRateLimiter('stripe-webhook', 120),
+  express.raw({ type: 'application/json', limit: '1mb' }),
+  (req, res) => void handleStripeWebhook(req, res)
+);
+app.get('/api/payments/config', createRateLimiter('payments-config', 120), handleGetPaymentsConfig);
+
 app.use('/api/gemini', createRateLimiter('gemini', 90), requireAuthenticatedUser, requireActiveAccount);
 app.use('/api/ai/openai', createRateLimiter('ai', 90), requireAuthenticatedUser, requireActiveAccount);
 app.use('/api/ai/chat', createRateLimiter('ai', 90), requireAuthenticatedUser, requireActiveAccount);
@@ -507,6 +513,7 @@ const oagBaseUrlCursor = { idx: 0 };
 const oagFlightInfoKeyCursor = { idx: 0 };
 const oagConnectionsKeyCursor = { idx: 0 };
 const oagMasterDataKeyCursor = { idx: 0 };
+const stripeKeyCursor = { idx: 0 };
 let flightTrackerRotationIdx = 0;
 let visaAdvisorRotationIdx = 0;
 let travelLanguagesRotationIdx = 0;
@@ -526,6 +533,7 @@ let visaDirectRotationCount = 0;
 let oagFlightInfoRotationCount = 0;
 let oagConnectionsRotationCount = 0;
 let oagMasterDataRotationCount = 0;
+let stripeRotationCount = 0;
 
 function isSafeHttpsUrl(rawUrl: string): boolean {
   try {
@@ -584,6 +592,51 @@ function getGeminiBaseUrls(): string[] {
 function getActiveApiKey(): string {
   const candidates = getRotatedCandidates('gemini', getGeminiApiKeys(), geminiKeyCursor);
   return candidates[0] || '';
+}
+
+function getStripeSecretKeys(): string[] {
+  const direct = collectSecretKeyPool(
+    [
+      /^STRIPE_(?:SECRET|RESTRICTED|API)_KEYS?(?:_.*)?$/i,
+      /^STRIPE_KEYS?(?:_.*)?$/i,
+      /^STRIPE_LIVE_KEY(?:_.*)?$/i,
+      /^STRIPE_TEST_KEY(?:_.*)?$/i,
+    ],
+    [/PUBLISHABLE/i, /PUBLIC/i, /WEBHOOK/i]
+  ).filter((token) => !/^pk_/i.test(token) && !/^whsec_/i.test(token));
+
+  const tokenPrefixed = collectSecretKeyPool([/^STRIPE/i], [/PUBLISHABLE/i, /PUBLIC/i, /WEBHOOK/i]).filter(
+    (token) => /^(?:sk|rk)_(?:live|test)_/i.test(token)
+  );
+
+  return Array.from(new Set([...direct, ...tokenPrefixed]));
+}
+
+function getStripePublishableKeys(): string[] {
+  const direct = collectSecretKeyPool([
+    /^(?:VITE_)?STRIPE_(?:PUBLISHABLE|PUBLIC)_KEYS?(?:_.*)?$/i,
+  ]).filter((token) => !/^(?:sk|rk|whsec)_/i.test(token));
+
+  const tokenPrefixed = collectSecretKeyPool([/^(?:VITE_)?STRIPE/i]).filter((token) =>
+    /^pk_(?:live|test)_/i.test(token)
+  );
+
+  return Array.from(new Set([...direct, ...tokenPrefixed]));
+}
+
+function getStripeWebhookSecrets(): string[] {
+  const direct = collectSecretKeyPool([/^STRIPE_WEBHOOK_SECRETS?(?:_.*)?$/i]).filter(
+    (token) => !/^(?:sk|rk|pk)_/i.test(token)
+  );
+  const tokenPrefixed = collectSecretKeyPool([/^STRIPE/i]).filter((token) => /^whsec_/i.test(token));
+  return Array.from(new Set([...direct, ...tokenPrefixed]));
+}
+
+function createStripeClient(secretKey: string): Stripe {
+  return new Stripe(secretKey, {
+    maxNetworkRetries: 2,
+    timeout: 15_000,
+  });
 }
 
 function getOpenRouterApiKeys(): string[] {
@@ -1765,16 +1818,7 @@ async function streamOpenAICompatibleProvider(options: {
 }
 
 function mapOpenAiModel(modelName?: string): string {
-  const envDefault = (process.env.OPENAI_MODEL || '').trim();
-  if (modelName && /^(?:gpt-|o[134](?:-|$)|chatgpt-)/i.test(modelName.trim())) {
-    return modelName.trim();
-  }
-  if (envDefault) return envDefault;
-  const lower = (modelName || '').toLowerCase();
-  if (lower.includes('argon') || lower.includes('pro') || lower.includes('carbon')) {
-    return 'gpt-4o';
-  }
-  return 'gpt-4o-mini';
+  return mapAllowedOpenAiModel(modelName, process.env.OPENAI_MODEL);
 }
 
 function extractTextFromOpenAiResponsesPayload(data: any): string {
@@ -2282,7 +2326,7 @@ async function executeTextAiWithFallback(options: {
                 provider: 'openrouter',
                 contents,
                 systemInstruction,
-                model: 'openrouter/auto',
+                model: 'google/gemini-2.5-flash',
                 config,
               });
             } catch (autoErr: any) {
@@ -2522,7 +2566,7 @@ app.post('/api/gemini/generate-videos', async (req, res) => {
     if (typeof prompt !== 'string' || !prompt.trim()) {
       return res.status(400).json({ error: 'Prompt is required' });
     }
-    const targetModel = model || 'veo-3.1-fast-generate-preview';
+    const targetModel = mapVideoModel(model);
     const operation = await executeWithGeminiRotation((ai) =>
       ai.models.generateVideos({
         model: targetModel,
@@ -5642,7 +5686,7 @@ async function callMailerLiteWithRotation(
   throw new Error(lastError);
 }
 
-app.get('/api/integrations/health', async (req, res) => {
+app.get('/api/integrations/health', requireAuthenticatedUser, requireSuperAdmin, async (req, res) => {
   const probe = req.query.probe === '1';
   const mailerLiteKeys = getMailerLiteApiKeys();
   const twilioKeys = getTwilioApiKeys();
@@ -5740,6 +5784,27 @@ app.get('/api/integrations/health', async (req, res) => {
     pwPushRotationCount += 1;
   }
 
+  const stripeKeys = getStripeSecretKeys();
+  const stripePubKeys = getStripePublishableKeys();
+  const stripeWebhookSecrets = getStripeWebhookSecrets();
+  let stripeProbe: { ok: boolean; mode?: 'live' | 'test'; error?: string } | null = null;
+  if (probe && stripeKeys.length > 0) {
+    const candidates = getRotatedCandidates('stripe', stripeKeys, stripeKeyCursor);
+    try {
+      const stripe = createStripeClient(candidates[0]);
+      await stripe.balance.retrieve();
+      stripeProbe = {
+        ok: true,
+        mode: candidates[0].startsWith('sk_live_') || candidates[0].startsWith('rk_live_') ? 'live' : 'test',
+      };
+    } catch (err: any) {
+      stripeProbe = {
+        ok: false,
+        error: sanitizeUpstreamErrorMessage(err?.message, 'Stripe balance check failed.'),
+      };
+    }
+  }
+
   res.json({
     mailerLite: {
       configured: mailerLiteKeys.length > 0,
@@ -5765,6 +5830,18 @@ app.get('/api/integrations/health', async (req, res) => {
       // Intentionally never auto-fetched so view-limited links are preserved
       autoFetchDisabled: true,
     },
+    stripe: {
+      configured: stripeKeys.length > 0,
+      poolSize: stripeKeys.length,
+      publishableKeyConfigured: stripePubKeys.length > 0,
+      webhookSecretConfigured: stripeWebhookSecrets.length > 0,
+      mode: stripeKeys.some((k) => k.startsWith('sk_live_') || k.startsWith('rk_live_'))
+        ? 'live'
+        : stripeKeys.length > 0
+        ? 'test'
+        : 'unconfigured',
+      probe: stripeProbe,
+    },
     aiProviders: {
       geminiPoolSize: getGeminiApiKeys().length,
       openAiPoolSize: getOpenAiApiKeys().length,
@@ -5778,7 +5855,7 @@ app.get('/api/integrations/health', async (req, res) => {
 });
 
 // 5b-11. Unified Multi-Provider AI, OpenAI Responses & OpenRouter Endpoints
-app.get('/api/ai/providers', (_req, res) => {
+app.get('/api/ai/providers', requireAuthenticatedUser, requireActiveAccount, (_req, res) => {
   res.json({
     anyConfigured: hasAnyTextAiConfigured(),
     providers: {
@@ -7129,6 +7206,171 @@ app.post('/api/banking/validate-connection', async (req, res) => {
   }
 });
 
+function handleGetPaymentsConfig(_req: express.Request, res: express.Response) {
+  const stripeSecretKeys = getStripeSecretKeys();
+  const stripePublishableKeys = getStripePublishableKeys();
+  const paystackKey = (process.env.PAYSTACK_SECRET_KEY || '').trim();
+  const flutterwaveKey = (process.env.FLUTTERWAVE_SECRET_KEY || '').trim();
+  const activePubKey = stripePublishableKeys[0] || '';
+  const isLive =
+    activePubKey.startsWith('pk_live_') ||
+    stripeSecretKeys.some((k) => k.startsWith('sk_live_') || k.startsWith('rk_live_'));
+
+  return res.json({
+    ok: true,
+    stripeConfigured: stripeSecretKeys.length > 0,
+    stripeElementsReady: stripeSecretKeys.length > 0 && Boolean(activePubKey),
+    publishableKey: activePubKey || null,
+    stripeMode: stripeSecretKeys.length === 0 ? 'unconfigured' : isLive ? 'live' : 'test',
+    providers: {
+      stripe: stripeSecretKeys.length > 0,
+      paystack: Boolean(paystackKey),
+      flutterwave: Boolean(flutterwaveKey),
+    },
+  });
+}
+
+async function recordVerifiedSettlementLedger(params: {
+  settlementId: string;
+  transactionRef: string;
+  authorizationCode: string;
+  userId: string;
+  bookingCategory: string;
+  itemId: string;
+  itemTitle: string;
+  amount: number;
+  currency: string;
+  paymentMethod: string;
+  customerName: string;
+  customerEmail: string;
+  protectionGuarantee: string;
+  metadata: Record<string, unknown>;
+  settledAt: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    return {
+      ok: false,
+      error: 'Server settlement ledger key (SUPABASE_SERVICE_ROLE_KEY) is not configured.',
+    };
+  }
+
+  const res = await fetch(
+    `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/payment_settlements?on_conflict=settlement_id`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        Prefer: 'resolution=ignore-duplicates,return=minimal',
+      },
+      body: JSON.stringify({
+        settlement_id: params.settlementId,
+        transaction_ref: params.transactionRef,
+        authorization_code: params.authorizationCode,
+        user_id: params.userId,
+        booking_category: params.bookingCategory,
+        item_id: params.itemId,
+        item_title: params.itemTitle,
+        amount: params.amount,
+        currency: params.currency,
+        payment_method: params.paymentMethod,
+        customer_name: params.customerName,
+        customer_email: params.customerEmail,
+        status: 'Settled',
+        protection_guarantee: params.protectionGuarantee,
+        metadata: params.metadata,
+        settled_at: params.settledAt,
+      }),
+    }
+  );
+
+  if (!res.ok) {
+    const errTxt = await res.text().catch(() => '');
+    return {
+      ok: false,
+      error: sanitizeUpstreamErrorMessage(errTxt, 'Failed to record server-verified settlement receipt.'),
+    };
+  }
+  return { ok: true };
+}
+
+async function handleStripeWebhook(req: express.Request, res: express.Response) {
+  const webhookSecrets = getStripeWebhookSecrets();
+  const stripeSecretKeys = getStripeSecretKeys();
+  const sigHeader = req.headers['stripe-signature'];
+  const signature = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+
+  if (webhookSecrets.length === 0 || stripeSecretKeys.length === 0) {
+    return res.status(503).json({ error: 'Stripe webhook secret or API key is not configured.' });
+  }
+  if (!signature || !Buffer.isBuffer(req.body)) {
+    return res.status(400).json({ error: 'Missing stripe-signature header or raw request payload.' });
+  }
+
+  const stripe = createStripeClient(stripeSecretKeys[0]);
+  let event: Stripe.Event | null = null;
+  for (const whSecret of webhookSecrets) {
+    try {
+      event = stripe.webhooks.constructEvent(req.body, signature, whSecret);
+      break;
+    } catch {
+      // Try next configured webhook secret if rotated
+    }
+  }
+
+  if (!event) {
+    return res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
+  }
+
+  try {
+    if (event.type === 'payment_intent.succeeded' || event.type === 'checkout.session.completed') {
+      const obj: any = event.data.object;
+      const meta = (obj?.metadata || {}) as Record<string, string>;
+      const userId = String(meta.userId || '').trim();
+      const bookingCategory = String(meta.bookingCategory || '').trim().toLowerCase();
+      if (userId && ALLOWED_PAYMENT_CATEGORIES.has(bookingCategory)) {
+        const piId =
+          event.type === 'checkout.session.completed'
+            ? String(obj.payment_intent || obj.id)
+            : String(obj.id);
+        const amountRaw =
+          event.type === 'checkout.session.completed'
+            ? Number(obj.amount_total || 0) / 100
+            : Number(obj.amount_received ?? obj.amount ?? 0) / 100;
+        const currency = String(obj.currency || 'zar').toUpperCase();
+        const transactionRef =
+          String(meta.transactionRef || '').trim() ||
+          `AFR-STR-${piId.replace(/^pi_/i, '').slice(-8).toUpperCase()}`;
+
+        await recordVerifiedSettlementLedger({
+          settlementId: `STL-STR-${piId.slice(0, 32)}`,
+          transactionRef,
+          authorizationCode: String(obj.latest_charge || piId).slice(0, 64),
+          userId,
+          bookingCategory,
+          itemId: String(meta.itemId || '').slice(0, 120),
+          itemTitle: String(meta.itemTitle || 'AfriEstate Reservation').slice(0, 180),
+          amount: Math.round(amountRaw * 100) / 100,
+          currency,
+          paymentMethod: 'Card',
+          customerName: String(meta.customerName || 'AfriEstate Guest').slice(0, 120),
+          customerEmail: String(meta.customerEmail || obj.receipt_email || 'receipts@afriestate.africa')
+            .toLowerCase()
+            .slice(0, 140),
+          protectionGuarantee: 'AfriEstate Verified Escrow (STRIPE Webhook Settlement)',
+          metadata: { ...meta, stripeEventId: event.id, stripePaymentIntentId: piId },
+          settledAt: new Date().toISOString(),
+        });
+      }
+    }
+    return res.json({ received: true, eventType: event.type });
+  } catch (err: any) {
+    console.error('[Stripe Webhook error]:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to process verified Stripe webhook event.' });
+  }
+}
+
 async function verifyPaymentWithConfiguredProvider(params: {
   paymentToken: string;
   providerHint?: string;
@@ -7142,10 +7384,13 @@ async function verifyPaymentWithConfiguredProvider(params: {
       provider: string;
       authorizationCode: string;
       settlementId: string;
+      cardBrand?: string;
+      cardLast4?: string;
       reason?: string;
     }
 > {
-  const stripeKey = (process.env.STRIPE_SECRET_KEY || '').trim();
+  const stripeKeys = getStripeSecretKeys();
+  const stripeKey = stripeKeys[0] || '';
   const paystackKey = (process.env.PAYSTACK_SECRET_KEY || '').trim();
   const flutterwaveKey = (process.env.FLUTTERWAVE_SECRET_KEY || '').trim();
 
@@ -7215,35 +7460,357 @@ async function verifyPaymentWithConfiguredProvider(params: {
     };
   }
 
-  if (stripeKey) {
-    const res = await fetch(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(ref)}`, {
-      headers: { Authorization: `Bearer ${stripeKey}`, Accept: 'application/json' },
-    });
-    const pi: any = await res.json().catch(() => ({}));
-    const paidAmount = Number(pi?.amount_received ?? pi?.amount ?? 0) / 100;
-    const paidCurrency = String(pi?.currency || '').toUpperCase();
-    const ok =
-      res.ok &&
-      pi?.status === 'succeeded' &&
-      paidAmount + 0.01 >= params.expectedAmount &&
-      paidCurrency === params.expectedCurrency;
+  if (stripeKeys.length > 0) {
+    const candidates = getRotatedCandidates('stripe', stripeKeys, stripeKeyCursor);
+    stripeRotationCount += 1;
+    let lastReason = 'Stripe PaymentIntent verification failed.';
+
+    for (const keyCandidate of candidates) {
+      try {
+        const stripe = createStripeClient(keyCandidate);
+        let pi: Stripe.PaymentIntent | null = null;
+
+        if (ref.startsWith('cs_')) {
+          const session = await stripe.checkout.sessions.retrieve(ref, {
+            expand: ['payment_intent', 'payment_intent.latest_charge'],
+          });
+          if (session.payment_status !== 'paid') {
+            return {
+              configured: true,
+              verified: false,
+              provider: 'stripe',
+              authorizationCode: '',
+              settlementId: '',
+              reason: `Stripe Checkout session is ${session.payment_status}, not paid.`,
+            };
+          }
+          if (typeof session.payment_intent === 'object' && session.payment_intent) {
+            pi = session.payment_intent as Stripe.PaymentIntent;
+          } else if (typeof session.payment_intent === 'string') {
+            pi = await stripe.paymentIntents.retrieve(session.payment_intent, {
+              expand: ['latest_charge'],
+            });
+          }
+        } else {
+          pi = await stripe.paymentIntents.retrieve(ref, {
+            expand: ['latest_charge'],
+          });
+        }
+
+        if (!pi) {
+          return {
+            configured: true,
+            verified: false,
+            provider: 'stripe',
+            authorizationCode: '',
+            settlementId: '',
+            reason: 'Stripe PaymentIntent record was not found.',
+          };
+        }
+
+        const paidAmount = Number(pi.amount_received || pi.amount || 0) / 100;
+        const paidCurrency = String(pi.currency || '').toUpperCase();
+        const latestCharge =
+          pi.latest_charge && typeof pi.latest_charge === 'object'
+            ? (pi.latest_charge as Stripe.Charge)
+            : null;
+        const cardDetails = latestCharge?.payment_method_details?.card;
+        const ok =
+          pi.status === 'succeeded' &&
+          paidAmount + 0.01 >= params.expectedAmount &&
+          paidCurrency === params.expectedCurrency;
+
+        return {
+          configured: true,
+          verified: ok,
+          provider: 'stripe',
+          authorizationCode: String(latestCharge?.id || pi.id || ref).slice(0, 64),
+          settlementId: `STL-STR-${String(pi.id || ref).slice(0, 32)}`,
+          cardBrand: cardDetails?.brand ? String(cardDetails.brand).toUpperCase() : undefined,
+          cardLast4: cardDetails?.last4 ? String(cardDetails.last4) : undefined,
+          reason: ok
+            ? undefined
+            : `Stripe PaymentIntent status is '${pi.status}' (${paidAmount} ${paidCurrency}), expected succeeded >= ${params.expectedAmount} ${params.expectedCurrency}.`,
+        };
+      } catch (err: any) {
+        lastReason = sanitizeUpstreamErrorMessage(err?.message, 'Stripe verification error.');
+        const status = Number(err?.statusCode || 0);
+        if (status === 401 || status === 403 || status === 429 || status >= 500) {
+          markKeyCooldown('stripe', keyCandidate, status === 429 ? 60_000 : 300_000);
+          continue;
+        }
+        break;
+      }
+    }
+
     return {
       configured: true,
-      verified: ok,
+      verified: false,
       provider: 'stripe',
-      authorizationCode: String(pi?.latest_charge || pi?.id || ref).slice(0, 64),
-      settlementId: `STL-STR-${String(pi?.id || ref).slice(0, 32)}`,
-      reason: ok ? undefined : pi?.error?.message || 'Stripe PaymentIntent is not succeeded or amount/currency mismatched.',
+      authorizationCode: '',
+      settlementId: '',
+      reason: lastReason,
     };
   }
 
   return { configured: false };
 }
 
+function validateAndComputeSettlementInput(body: any):
+  | {
+      ok: false;
+      status: number;
+      error: string;
+    }
+  | {
+      ok: true;
+      bookingCategory: string;
+      itemId: string;
+      itemTitle: string;
+      authoritativeAmount: number;
+      currency: string;
+      customerName: string;
+      customerEmail: string;
+      cleanMetadata: Record<string, string | number | boolean>;
+    } {
+  const {
+    bookingCategory,
+    itemId,
+    itemTitle,
+    amount,
+    currency = 'ZAR',
+    customerName,
+    customerEmail,
+    metadata = {},
+  } = body || {};
+
+  const normalizedCategory = String(bookingCategory || '').trim().toLowerCase();
+  if (!ALLOWED_PAYMENT_CATEGORIES.has(normalizedCategory)) {
+    return {
+      ok: false,
+      status: 403,
+      error:
+        'Online payment settlement is strictly restricted to Flights, Short-Stay Accommodations, and Car Hire. Long-term rental properties, properties for sale, and investment properties must not be settled on the platform.',
+    };
+  }
+
+  let authoritativeAmount = Number(amount);
+  if (normalizedCategory === 'short-stay' && metadata?.roomId) {
+    const serverTotals = computeAuthoritativeStayTotals({
+      roomId: String(metadata.roomId),
+      ratePlanName: String(metadata.ratePlan || 'Flexible'),
+      termMode: 'short-term',
+      nights: Number(metadata.nights) || 1,
+      months: 1,
+      payOption: metadata.payOption === 'property' ? 'property' : 'now',
+    });
+    authoritativeAmount = serverTotals.payToday;
+  }
+
+  if (!Number.isFinite(authoritativeAmount) || authoritativeAmount <= 0 || authoritativeAmount > 50_000_000) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'A valid positive settlement amount within transaction limits is required.',
+    };
+  }
+
+  const normalizedCurrency = String(currency || 'ZAR').trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(normalizedCurrency)) {
+    return { ok: false, status: 400, error: 'A valid 3-letter ISO currency code is required.' };
+  }
+
+  const cleanName = typeof customerName === 'string' ? customerName.trim().slice(0, 120) : '';
+  const cleanEmail = typeof customerEmail === 'string' ? customerEmail.trim().toLowerCase().slice(0, 140) : '';
+  if (!cleanName || cleanName.length < 2) {
+    return { ok: false, status: 400, error: 'Customer full name is required for payment settlement.' };
+  }
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { ok: false, status: 400, error: 'A valid customer email is required for digital receipt delivery.' };
+  }
+
+  const cleanMetadata: Record<string, string | number | boolean> =
+    typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
+      ? Object.fromEntries(
+          Object.entries(metadata)
+            .slice(0, 20)
+            .map(([k, v]) => [
+              String(k).slice(0, 64),
+              typeof v === 'string'
+                ? v.slice(0, 200)
+                : typeof v === 'number' || typeof v === 'boolean'
+                ? v
+                : String(v ?? '').slice(0, 200),
+            ])
+        )
+      : {};
+
+  return {
+    ok: true,
+    bookingCategory: normalizedCategory,
+    itemId: String(itemId || '').slice(0, 120),
+    itemTitle: String(itemTitle || 'AfriEstate Reservation').slice(0, 180),
+    authoritativeAmount: Math.round(authoritativeAmount * 100) / 100,
+    currency: normalizedCurrency,
+    customerName: cleanName,
+    customerEmail: cleanEmail,
+    cleanMetadata,
+  };
+}
+
+app.post('/api/payments/stripe/create-intent', async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    if (!authUser?.id) {
+      return res.status(401).json({ ok: false, error: 'Authentication required to initialize Stripe payment.' });
+    }
+    if ((req as any).authProfile?.is_wallet_frozen) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Payment and wallet settlement privileges are frozen by platform governance.',
+      });
+    }
+
+    const stripeKeys = getStripeSecretKeys();
+    if (stripeKeys.length === 0) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Stripe secret key is not configured on the server.',
+      });
+    }
+
+    const parsed = validateAndComputeSettlementInput(req.body);
+    if ('error' in parsed) {
+      return res.status(parsed.status).json({ ok: false, error: parsed.error });
+    }
+
+    const amountMinor = Math.round(parsed.authoritativeAmount * 100);
+    if (amountMinor < 100) {
+      return res.status(400).json({ ok: false, error: 'Amount is below minimum processor threshold.' });
+    }
+
+    const candidates = getRotatedCandidates('stripe', stripeKeys, stripeKeyCursor);
+    stripeRotationCount += 1;
+    let lastError = 'Unable to create Stripe PaymentIntent.';
+
+    for (const keyCandidate of candidates) {
+      try {
+        const stripe = createStripeClient(keyCandidate);
+        const intent = await stripe.paymentIntents.create({
+          amount: amountMinor,
+          currency: parsed.currency.toLowerCase(),
+          receipt_email: parsed.customerEmail,
+          automatic_payment_methods: { enabled: true },
+          description: `AfriEstate ${parsed.bookingCategory}: ${parsed.itemTitle}`.slice(0, 250),
+          metadata: {
+            userId: String(authUser.id),
+            bookingCategory: parsed.bookingCategory,
+            itemId: parsed.itemId,
+            itemTitle: parsed.itemTitle,
+            customerName: parsed.customerName,
+            customerEmail: parsed.customerEmail,
+          },
+        });
+
+        return res.json({
+          ok: true,
+          paymentIntentId: intent.id,
+          clientSecret: intent.client_secret,
+          amount: parsed.authoritativeAmount,
+          currency: parsed.currency,
+          publishableKey: getStripePublishableKeys()[0] || null,
+        });
+      } catch (err: any) {
+        lastError = sanitizeUpstreamErrorMessage(err?.message, lastError);
+        const status = Number(err?.statusCode || 0);
+        if (status === 401 || status === 403 || status === 429 || status >= 500) {
+          markKeyCooldown('stripe', keyCandidate, status === 429 ? 60_000 : 300_000);
+          continue;
+        }
+        break;
+      }
+    }
+
+    return res.status(502).json({ ok: false, error: lastError });
+  } catch (error: any) {
+    return res.status(500).json({ ok: false, error: error?.message || 'Unable to create Stripe PaymentIntent.' });
+  }
+});
+
+app.post('/api/payments/stripe/create-checkout-session', async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    if (!authUser?.id) {
+      return res.status(401).json({ ok: false, error: 'Authentication required to create Stripe Checkout session.' });
+    }
+    if ((req as any).authProfile?.is_wallet_frozen) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Payment and wallet settlement privileges are frozen by platform governance.',
+      });
+    }
+
+    const stripeKeys = getStripeSecretKeys();
+    if (stripeKeys.length === 0) {
+      return res.status(503).json({ ok: false, error: 'Stripe secret key is not configured on the server.' });
+    }
+
+    const parsed = validateAndComputeSettlementInput(req.body);
+    if ('error' in parsed) {
+      return res.status(parsed.status).json({ ok: false, error: parsed.error });
+    }
+
+    const origin = getSafeRequestOrigin(req);
+    const returnUrlBase = `${origin}${parsed.bookingCategory === 'flight' ? '/book-flights' : parsed.bookingCategory === 'car-hire' ? '/rent-a-car' : '/book-a-stay'}`;
+    const stripe = createStripeClient(getRotatedCandidates('stripe', stripeKeys, stripeKeyCursor)[0]);
+    stripeRotationCount += 1;
+
+    const session = await stripe.checkout.sessions.create({
+      mode: 'payment',
+      customer_email: parsed.customerEmail,
+      line_items: [
+        {
+          price_data: {
+            currency: parsed.currency.toLowerCase(),
+            product_data: {
+              name: parsed.itemTitle,
+              description: `AfriEstate ${parsed.bookingCategory} reservation`,
+            },
+            unit_amount: Math.round(parsed.authoritativeAmount * 100),
+          },
+          quantity: 1,
+        },
+      ],
+      success_url: `${returnUrlBase}?stripe_session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${returnUrlBase}?stripe_cancelled=1`,
+      metadata: {
+        userId: String(authUser.id),
+        bookingCategory: parsed.bookingCategory,
+        itemId: parsed.itemId,
+        itemTitle: parsed.itemTitle,
+        customerName: parsed.customerName,
+        customerEmail: parsed.customerEmail,
+      },
+    });
+
+    return res.json({
+      ok: true,
+      sessionId: session.id,
+      checkoutUrl: session.url,
+      amount: parsed.authoritativeAmount,
+      currency: parsed.currency,
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      ok: false,
+      error: sanitizeUpstreamErrorMessage(err?.message, 'Unable to create Stripe Checkout session.'),
+    });
+  }
+});
+
 app.post('/api/payments/settle', async (req, res) => {
   try {
     const authUser = (req as any).authUser;
-    const authToken = String((req as any).authToken || '');
     if (!authUser?.id) {
       return res.status(401).json({ ok: false, error: 'Authentication required for payment settlement.' });
     }
@@ -7255,58 +7822,18 @@ app.post('/api/payments/settle', async (req, res) => {
       });
     }
 
-    const {
-      bookingCategory,
-      itemId,
-      itemTitle,
-      amount,
-      currency = 'ZAR',
-      paymentMethod = 'Card',
-      customerName,
-      customerEmail,
-      paymentDetails = {},
-      metadata = {},
-    } = req.body || {};
-
-    const normalizedCategory = String(bookingCategory || '').trim().toLowerCase();
-    if (!ALLOWED_PAYMENT_CATEGORIES.has(normalizedCategory)) {
-      return res.status(403).json({
-        ok: false,
-        error:
-          'Online payment settlement is strictly restricted to Flights, Short-Stay Accommodations, and Car Hire. Long-term rental properties, properties for sale, and investment properties must not be settled on the platform.',
-      });
+    const parsed = validateAndComputeSettlementInput(req.body);
+    if ('error' in parsed) {
+      return res.status(parsed.status).json({ ok: false, error: parsed.error });
     }
 
-    let authoritativeAmount = Number(amount);
-    if (!Number.isFinite(authoritativeAmount) || authoritativeAmount <= 0 || authoritativeAmount > 50_000_000) {
-      return res.status(400).json({ ok: false, error: 'A valid positive settlement amount within transaction limits is required.' });
-    }
-
-    if (normalizedCategory === 'short-stay' && metadata?.roomId && metadata?.nights) {
-      const serverTotals = computeAuthoritativeStayTotals({
-        roomId: String(metadata.roomId),
-        ratePlanName: String(metadata.ratePlan || 'Flexible'),
-        termMode: 'short-term',
-        nights: Number(metadata.nights),
-        months: 1,
-        payOption: metadata.payOption === 'property' ? 'property' : 'now',
-      });
-      authoritativeAmount = serverTotals.payToday;
-    }
-
-    const normalizedCurrency = String(currency || 'ZAR').trim().toUpperCase();
-    if (!/^[A-Z]{3}$/.test(normalizedCurrency)) {
-      return res.status(400).json({ ok: false, error: 'A valid 3-letter ISO currency code is required.' });
-    }
-
-    const cleanName = typeof customerName === 'string' ? customerName.trim().slice(0, 120) : '';
-    const cleanEmail = typeof customerEmail === 'string' ? customerEmail.trim().toLowerCase().slice(0, 140) : '';
-    if (!cleanName || cleanName.length < 2) {
-      return res.status(400).json({ error: 'Customer full name is required for payment settlement.' });
-    }
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      return res.status(400).json({ error: 'A valid customer email is required for digital receipt delivery.' });
-    }
+    const { paymentMethod = 'Card', paymentDetails = {} } = req.body || {};
+    const normalizedCategory = parsed.bookingCategory;
+    const authoritativeAmount = parsed.authoritativeAmount;
+    const normalizedCurrency = parsed.currency;
+    const cleanName = parsed.customerName;
+    const cleanEmail = parsed.customerEmail;
+    const cleanMetadata = parsed.cleanMetadata;
 
     if (!ALLOWED_PAYMENT_METHODS.has(String(paymentMethod))) {
       return res.status(400).json({ error: 'Unsupported payment method selected.' });
@@ -7322,15 +7849,18 @@ app.post('/api/payments/settle', async (req, res) => {
       });
     }
 
+    const paymentToken = String(paymentDetails?.paymentToken || paymentDetails?.providerRef || '').trim();
+    const isStripeToken = paymentToken.startsWith('pi_') || paymentToken.startsWith('cs_');
+
     let safeCardBrand: string | undefined;
     let safeCardLast4: string | undefined;
-    if (paymentMethod === 'Card') {
+    if (paymentMethod === 'Card' && !isStripeToken) {
       const last4 = String(paymentDetails?.cardLast4 || '').replace(/\D/g, '');
       const expiry = String(paymentDetails?.cardExpiry || '').trim();
       const brand = String(paymentDetails?.cardBrand || 'Card').trim().slice(0, 24);
       if (last4.length !== 4 || !/^(0[1-9]|1[0-2])\/\d{2,4}$/.test(expiry)) {
         return res.status(400).json({
-          error: 'Tokenized card authorization requires valid last 4 digits and expiry (MM/YY).',
+          error: 'Tokenized card authorization requires valid last 4 digits and expiry (MM/YY) or a verified Stripe PaymentIntent.',
         });
       }
       safeCardLast4 = last4;
@@ -7346,11 +7876,10 @@ app.post('/api/payments/settle', async (req, res) => {
       }
     }
 
-    const paymentToken = String(paymentDetails?.paymentToken || paymentDetails?.providerRef || '').trim();
     const providerVerification = await verifyPaymentWithConfiguredProvider({
       paymentToken,
       providerHint: typeof paymentDetails?.provider === 'string' ? paymentDetails.provider : undefined,
-      expectedAmount: Math.round(authoritativeAmount * 100) / 100,
+      expectedAmount: authoritativeAmount,
       expectedCurrency: normalizedCurrency,
     });
 
@@ -7371,6 +7900,9 @@ app.post('/api/payments/settle', async (req, res) => {
       });
     }
 
+    if (providerVerification.cardBrand) safeCardBrand = providerVerification.cardBrand;
+    if (providerVerification.cardLast4) safeCardLast4 = providerVerification.cardLast4;
+
     const randomBlock = crypto.randomInt(100000, 999999);
     const prefix =
       normalizedCategory === 'flight'
@@ -7383,65 +7915,34 @@ app.post('/api/payments/settle', async (req, res) => {
     const settlementId = providerVerification.settlementId;
     const authorizationCode = providerVerification.authorizationCode;
     const settledAt = new Date().toISOString();
-
-    const cleanMetadata =
-      typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
-        ? Object.fromEntries(
-            Object.entries(metadata)
-              .slice(0, 20)
-              .map(([k, v]) => [
-                String(k).slice(0, 64),
-                typeof v === 'string'
-                  ? v.slice(0, 200)
-                  : typeof v === 'number' || typeof v === 'boolean'
-                  ? v
-                  : String(v ?? '').slice(0, 200),
-              ])
-          )
-        : {};
-
     const protectionGuarantee = `AfriEstate Verified Escrow (${providerVerification.provider.toUpperCase()} Live Settlement)`;
 
-    if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-      return res.status(503).json({
-        ok: false,
-        error: 'Server settlement ledger key (SUPABASE_SERVICE_ROLE_KEY) is not configured.',
-      });
-    }
-
-    const ledgerRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/payment_settlements`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: SUPABASE_SERVICE_ROLE_KEY,
-        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-        Prefer: 'return=minimal',
+    const ledgerWrite = await recordVerifiedSettlementLedger({
+      settlementId,
+      transactionRef,
+      authorizationCode,
+      userId: String(authUser.id),
+      bookingCategory: normalizedCategory,
+      itemId: parsed.itemId,
+      itemTitle: parsed.itemTitle,
+      amount: authoritativeAmount,
+      currency: normalizedCurrency,
+      paymentMethod,
+      customerName: cleanName,
+      customerEmail: cleanEmail,
+      protectionGuarantee,
+      metadata: {
+        ...cleanMetadata,
+        provider: providerVerification.provider,
+        ...(isStripeToken ? { stripeToken: paymentToken } : {}),
       },
-      body: JSON.stringify({
-        settlement_id: settlementId,
-        transaction_ref: transactionRef,
-        authorization_code: authorizationCode,
-        user_id: String(authUser.id),
-        booking_category: normalizedCategory,
-        item_id: String(itemId || '').slice(0, 120),
-        item_title: String(itemTitle || 'AfriEstate Reservation').slice(0, 180),
-        amount: Math.round(authoritativeAmount * 100) / 100,
-        currency: normalizedCurrency,
-        payment_method: paymentMethod,
-        customer_name: cleanName,
-        customer_email: cleanEmail,
-        status: 'Settled',
-        protection_guarantee: protectionGuarantee,
-        metadata: cleanMetadata,
-        settled_at: settledAt,
-      }),
+      settledAt,
     });
 
-    if (!ledgerRes.ok) {
-      const errTxt = await ledgerRes.text().catch(() => '');
+    if (!ledgerWrite.ok) {
       return res.status(502).json({
         ok: false,
-        error: sanitizeUpstreamErrorMessage(errTxt, 'Failed to record server-verified settlement receipt.'),
+        error: ledgerWrite.error || 'Failed to record server-verified settlement receipt.',
       });
     }
 
@@ -7452,9 +7953,9 @@ app.post('/api/payments/settle', async (req, res) => {
       provider: providerVerification.provider,
       visaSupported: true,
       bookingCategory: normalizedCategory,
-      itemId: String(itemId || '').slice(0, 120),
-      itemTitle: String(itemTitle || 'AfriEstate Reservation').slice(0, 180),
-      amount: Math.round(authoritativeAmount * 100) / 100,
+      itemId: parsed.itemId,
+      itemTitle: parsed.itemTitle,
+      amount: authoritativeAmount,
       currency: normalizedCurrency,
       paymentMethod,
       cardBrand: safeCardBrand,
@@ -7767,16 +8268,20 @@ const ALLOWED_PLATFORM_BOOKING_CATEGORIES = new Set([
 async function hasVerifiedSettlementForUser(params: {
   reference: string;
   userId: string;
+  expectedCategory?: string;
   expectedMinAmount?: number;
 }): Promise<{ settled: boolean; amount?: number }> {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !params.reference) {
     return { settled: false };
   }
   try {
+    const categoryFilter = params.expectedCategory
+      ? `&booking_category=eq.${encodeURIComponent(params.expectedCategory)}`
+      : '';
     const res = await fetch(
       `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/payment_settlements?transaction_ref=eq.${encodeURIComponent(
         params.reference
-      )}&user_id=eq.${encodeURIComponent(params.userId)}&status=eq.Settled&select=amount&limit=1`,
+      )}&user_id=eq.${encodeURIComponent(params.userId)}&status=eq.Settled${categoryFilter}&select=amount,booking_category&limit=1`,
       {
         method: 'GET',
         headers: {
@@ -7845,6 +8350,7 @@ app.post('/api/bookings/stays', async (req, res) => {
       const settled = await hasVerifiedSettlementForUser({
         reference: suppliedRef,
         userId: String(authUser.id),
+        expectedCategory: 'short-stay',
         expectedMinAmount: totals.payToday,
       });
       if (settled.settled) {
@@ -7937,6 +8443,7 @@ app.post('/api/bookings/platform', async (req, res) => {
       const settled = await hasVerifiedSettlementForUser({
         reference,
         userId: String(authUser.id),
+        expectedCategory: category,
       });
       if (settled.settled) {
         status = 'Confirmed';
