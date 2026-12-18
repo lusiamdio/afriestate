@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { ShieldCheckIcon } from '@heroicons/react/24/outline';
 import { publishCarRental } from '../lib/data';
-import type { Property, User } from '../types';
+import { PropertyStatus, type Property, type User } from '../types';
 import { useToast } from '../contexts/ToastContext';
+import { useAdminState } from '../contexts/AdminStateContext';
 import ImageDropzoneUploader, { type PresetImageOption } from './ImageDropzoneUploader';
 import {
   assertCanPublish,
@@ -33,6 +34,7 @@ const RentACarListingForm: React.FC<RentACarListingFormProps> = ({
   onBack,
 }) => {
   const { addToast } = useToast();
+  const { settings } = useAdminState();
   const [listingMode, setListingMode] = useState<'hire' | 'sale'>(initialListingMode);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -121,18 +123,24 @@ const RentACarListingForm: React.FC<RentACarListingFormProps> = ({
           image_url: gallery[0],
           images: gallery,
         },
-        currentUser
+        currentUser,
+        {
+          autoModerateListings: settings.securityPolicies.autoModerateListings,
+          isSuperAdmin: Boolean(currentUser.isSuperAdmin),
+        }
       );
 
       addToast(
-        published.status === 'Active'
+        published.status === PropertyStatus.ACTIVE
           ? `Vehicle "${published.title}" published live to Transport ${isForSale ? 'Car Sales' : 'Rentals'}!`
           : `Vehicle "${published.title}" submitted for review before live release in Transport ${isForSale ? 'Car Sales' : 'Rentals'}.`,
         'success'
       );
       onSuccess(published);
     } catch (err: any) {
-      setError(err.message || 'An error occurred while publishing your vehicle.');
+      const msg = err?.message || 'An error occurred while publishing your vehicle.';
+      setError(msg);
+      addToast(msg, 'error');
     } finally {
       setIsSubmitting(false);
     }

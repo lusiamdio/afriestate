@@ -202,3 +202,169 @@ export function resolveClientBucketIp(req: {
   const candidate = (req.ip || req.socket?.remoteAddress || 'unknown').trim();
   return candidate || 'unknown';
 }
+
+export type CanonicalListingStatus = 'Active' | 'Pending Approval' | 'Sold' | 'Draft' | 'Expired';
+
+const VALID_LISTING_STATUSES = new Set<CanonicalListingStatus>([
+  'Active',
+  'Pending Approval',
+  'Sold',
+  'Draft',
+  'Expired',
+]);
+
+export function normalizeListingStatus(status: unknown): CanonicalListingStatus | null {
+  const raw = String(status || '').trim();
+  if (VALID_LISTING_STATUSES.has(raw as CanonicalListingStatus)) {
+    return raw as CanonicalListingStatus;
+  }
+  const lower = raw.toLowerCase();
+  if (lower === 'active') return 'Active';
+  if (lower === 'pending' || lower === 'pending approval' || lower === 'pending_review') {
+    return 'Pending Approval';
+  }
+  if (lower === 'sold') return 'Sold';
+  if (lower === 'draft') return 'Draft';
+  if (lower === 'expired' || lower === 'hidden') return 'Expired';
+  return null;
+}
+
+export function resolveListingModerationStatus(params: {
+  requestedStatus?: unknown;
+  existingStatus?: unknown;
+  isSuperAdmin: boolean;
+  autoModerateListings: boolean;
+}): CanonicalListingStatus {
+  const requested = normalizeListingStatus(params.requestedStatus);
+  const existing = normalizeListingStatus(params.existingStatus);
+
+  if (params.isSuperAdmin) {
+    return requested || existing || 'Active';
+  }
+
+  if (requested === 'Draft') {
+    return 'Draft';
+  }
+
+  if (existing === 'Active') {
+    if (requested === 'Sold') return 'Sold';
+    return 'Active';
+  }
+
+  return params.autoModerateListings ? 'Pending Approval' : 'Active';
+}
+
+export function formatUpstreamDbErrorMessage(
+  rawMessage: unknown,
+  fallback = 'Upstream request failed.'
+): string {
+  const fallbackStr = String(fallback || 'Upstream request failed.').trim();
+  let text = typeof rawMessage === 'string' && rawMessage.trim() ? rawMessage.trim() : '';
+
+  if (!text && rawMessage && typeof rawMessage === 'object') {
+    const obj = rawMessage as Record<string, unknown>;
+    const msg = typeof obj.message === 'string' ? obj.message.trim() : '';
+    const err = typeof obj.error === 'string' ? obj.error.trim() : '';
+    const details = typeof obj.details === 'string' ? obj.details.trim() : '';
+    const hint = typeof obj.hint === 'string' ? obj.hint.trim() : '';
+    text = [msg || err, details !== msg ? details : '', hint !== msg && hint !== details ? hint : '']
+      .filter(Boolean)
+      .join(' — ');
+  } else if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const msg = typeof parsed.message === 'string' ? parsed.message.trim() : '';
+      const err = typeof parsed.error === 'string' ? parsed.error.trim() : '';
+      const details = typeof parsed.details === 'string' ? parsed.details.trim() : '';
+      const hint = typeof parsed.hint === 'string' ? parsed.hint.trim() : '';
+      const composed = [msg || err, details !== msg ? details : '', hint !== msg && hint !== details ? hint : '']
+        .filter(Boolean)
+        .join(' — ');
+      if (composed) {
+        text = composed;
+      }
+    } catch {
+      // Keep original text if JSON parsing fails
+    }
+  }
+
+  const finalText = text || fallbackStr;
+  return finalText
+    .replace(/([?&](?:apikey|api_key|key|token|subscription-key)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
+    .slice(0, 320);
+}
+
+export function evaluatePublishingPermission(params: {
+  isSuperAdmin: boolean;
+  profile?: {
+    role?: string;
+    status?: string;
+    can_publish?: boolean;
+    kyc_status?: string;
+    is_verified?: boolean;
+  } | null;
+  roleControl?: {
+    canPublishListings?: boolean;
+    requiresKycApproval?: boolean;
+  } | null;
+  userOverride?: {
+    status?: string;
+    canPublish?: boolean;
+    kycStatus?: string;
+  } | null;
+  countryConfig?: {
+    name?: string;
+    enabled?: boolean;
+  } | null;
+  requireKycToPublish?: boolean;
+}): { allowed: boolean; reason?: string } {
+  if (params.isSuperAdmin) {
+    return { allowed: true };
+  }
+
+  const effectiveStanding = String(params.userOverride?.status || params.profile?.status || 'Active').toLowerCase();
+  if (effectiveStanding === 'suspended' || effectiveStanding === 'restricted') {
+    return {
+      allowed: false,
+      reason: 'Your account publishing access is restricted or suspended by Platform Administration.',
+    };
+  }
+
+  if (params.userOverride?.canPublish === false || params.profile?.can_publish === false) {
+    return {
+      allowed: false,
+      reason: 'Your account publishing privileges are currently paused by Platform Administration.',
+    };
+  }
+
+  if (params.roleControl && params.roleControl.canPublishListings === false) {
+    return {
+      allowed: false,
+      reason: 'Your current account role is not permitted to publish new listings.',
+    };
+  }
+
+  if (params.countryConfig && params.countryConfig.enabled === false) {
+    return {
+      allowed: false,
+      reason: `${params.countryConfig.name || 'Selected'} market publishing is currently paused by Platform Administration.`,
+    };
+  }
+
+  const needsKyc = Boolean(params.requireKycToPublish || params.roleControl?.requiresKycApproval);
+  if (needsKyc) {
+    const kycApproved =
+      String(params.userOverride?.kycStatus || params.profile?.kyc_status || '').toLowerCase() === 'approved' ||
+      Boolean(params.profile?.is_verified);
+    if (!kycApproved) {
+      return {
+        allowed: false,
+        reason: 'KYC approval is required by platform governance before publishing listings.',
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+

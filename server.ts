@@ -19,12 +19,15 @@ import {
 } from './lib/seoRouting.ts';
 import {
   computeAuthoritativeStayTotals,
+  evaluatePublishingPermission,
+  formatUpstreamDbErrorMessage,
   isVerifiedSuperAdminProfile,
   mapOpenAiModel as mapAllowedOpenAiModel,
   mapOpenRouterModel as mapAllowedAiModel,
   mapVideoModel,
   rejectRawCardSensitiveFields,
   resolveClientBucketIp,
+  resolveListingModerationStatus,
 } from './lib/serverSecurityCore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -159,11 +162,7 @@ function hasSupabaseServerConfig(): boolean {
 }
 
 function sanitizeUpstreamErrorMessage(rawMessage: unknown, fallback = 'Upstream request failed.'): string {
-  const text = typeof rawMessage === 'string' && rawMessage.trim() ? rawMessage.trim() : fallback;
-  return text
-    .replace(/([?&](?:apikey|api_key|key|token|subscription-key)=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
-    .slice(0, 400);
+  return formatUpstreamDbErrorMessage(rawMessage, fallback);
 }
 
 async function verifyBearerTokenString(rawToken: string): Promise<{ user: any; accessToken: string } | null> {
@@ -203,6 +202,8 @@ async function verifyBearerSession(
 }
 
 async function fetchUserProfileRecord(userId: string, accessToken?: string): Promise<{
+  username?: string;
+  email?: string;
   role: string;
   status: string;
   is_wallet_frozen: boolean;
@@ -219,7 +220,7 @@ async function fetchUserProfileRecord(userId: string, accessToken?: string): Pro
   const timer = setTimeout(() => controller.abort(), 6_000);
   try {
     const res = await fetch(
-      `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/profiles?id=eq.${encodeURIComponent(String(userId))}&select=role,status,is_wallet_frozen,can_publish,kyc_status,is_verified&limit=1`,
+      `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/profiles?id=eq.${encodeURIComponent(String(userId))}&select=username,email,role,status,is_wallet_frozen,can_publish,kyc_status,is_verified&limit=1`,
       {
         method: 'GET',
         headers: {
@@ -234,6 +235,8 @@ async function fetchUserProfileRecord(userId: string, accessToken?: string): Pro
     const rows: any = await res.json();
     if (!Array.isArray(rows) || !rows[0]) return null;
     return {
+      username: rows[0].username ? String(rows[0].username) : undefined,
+      email: rows[0].email ? String(rows[0].email) : undefined,
       role: String(rows[0].role || 'user'),
       status: String(rows[0].status || 'Active'),
       is_wallet_frozen: Boolean(rows[0].is_wallet_frozen),
@@ -8612,6 +8615,31 @@ app.get('/api/governance/public', async (_req, res) => {
   }
 });
 
+async function fetchGovernanceOverridesMap(): Promise<Record<string, any>> {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    return {};
+  }
+  try {
+    const dbRes = await fetch(
+      `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/user_governance_overrides?id=eq.global&select=user_overrides&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: SUPABASE_SERVICE_ROLE_KEY,
+          Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+          Accept: 'application/json',
+        },
+      }
+    );
+    if (!dbRes.ok) return {};
+    const rows: any = await dbRes.json().catch(() => []);
+    const overrides = Array.isArray(rows) ? rows[0]?.user_overrides : null;
+    return overrides && typeof overrides === 'object' ? overrides : {};
+  } catch {
+    return {};
+  }
+}
+
 app.post('/api/listings/publish', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
   try {
     const authUser = (req as any).authUser;
@@ -8633,25 +8661,36 @@ app.post('/api/listings/publish', requireAuthenticatedUser, requireActiveAccount
       });
     }
 
-    const govRow = await fetchPublicGovernanceRow().catch(() => null);
+    const [govRow, overridesMap] = await Promise.all([
+      fetchPublicGovernanceRow().catch(() => null),
+      fetchGovernanceOverridesMap().catch(() => ({})),
+    ]);
     const countryConfigs: any[] = Array.isArray(govRow?.country_configs) ? govRow.country_configs : [];
     const targetCountry = countryConfigs.find(
       (c: any) => String(c?.name || '').toLowerCase() === cleanCountry.toLowerCase()
     );
-    if (!superAdmin && targetCountry && targetCountry.enabled === false) {
-      return res.status(403).json({
-        ok: false,
-        error: `${targetCountry.name} market publishing is currently paused by Platform Administration.`,
-      });
-    }
 
+    const uKey = String(profile?.username || '').toLowerCase();
+    const eKey = String(profile?.email || authUser?.email || '').toLowerCase();
+    const userOverride = (uKey && overridesMap[uKey]) || (eKey && overridesMap[eKey]) || null;
+    const effectiveRole = String(userOverride?.role || profile?.role || 'user').toLowerCase();
+    const roleControl = govRow?.role_controls?.[effectiveRole] || null;
     const secPolicies = govRow?.settings?.securityPolicies || {};
     const autoModerate = secPolicies.autoModerateListings !== undefined ? Boolean(secPolicies.autoModerateListings) : true;
     const requireKyc = Boolean(secPolicies.requireKycToPublish);
-    if (!superAdmin && requireKyc && String(profile?.kyc_status || '') !== 'Approved' && !profile?.is_verified) {
+
+    const permission = evaluatePublishingPermission({
+      isSuperAdmin: superAdmin,
+      profile,
+      roleControl,
+      userOverride,
+      countryConfig: targetCountry || null,
+      requireKycToPublish: requireKyc,
+    });
+    if (!permission.allowed) {
       return res.status(403).json({
         ok: false,
-        error: 'KYC approval is required by platform governance before publishing listings.',
+        error: permission.reason || 'Publishing is restricted by Platform Administration.',
       });
     }
 
@@ -8683,16 +8722,12 @@ app.post('/api/listings/publish', requireAuthenticatedUser, requireActiveAccount
       });
     }
 
-    const requestedDraft = prop.status === 'Draft';
-    const nextStatus = requestedDraft
-      ? 'Draft'
-      : superAdmin && prop.status === 'Active'
-      ? 'Active'
-      : existingRow && existingRow.status === 'Active'
-      ? 'Active'
-      : autoModerate
-      ? 'Pending Approval'
-      : 'Active';
+    const nextStatus = resolveListingModerationStatus({
+      requestedStatus: prop.status,
+      existingStatus: existingRow?.status,
+      isSuperAdmin: superAdmin,
+      autoModerateListings: autoModerate,
+    });
 
     const ownerDisplayName =
       sanitizeComplianceInput(authUser?.user_metadata?.full_name || authUser?.email, 80) || 'AfriEstate Partner';
@@ -8728,7 +8763,7 @@ app.post('/api/listings/publish', requireAuthenticatedUser, requireActiveAccount
       vr_tour_url: typeof prop.vrTourUrl === 'string' && prop.vrTourUrl.startsWith('https://') ? prop.vrTourUrl : null,
       agent_name: String(authUser?.email || ownerDisplayName),
       agent: {
-        name: ownerDisplayName,
+        name: sanitizeComplianceInput(prop?.agent?.name || ownerDisplayName, 80) || ownerDisplayName,
         phone: sanitizeComplianceInput(prop?.agent?.phone || '', 30),
         verified: superAdmin ? Boolean(prop?.agent?.verified) : Boolean(profile?.is_verified),
         rating: existingRow ? Number(prop?.agent?.rating || 0) : 0,
@@ -8793,22 +8828,28 @@ app.post('/api/listings/publish', requireAuthenticatedUser, requireActiveAccount
         persistedToDatabase: false,
         error: sanitizeUpstreamErrorMessage(
           errText,
-          'Unable to persist listing to the database. Ensure SUPABASE_SERVICE_ROLE_KEY or publishing permissions are configured.'
+          'Unable to persist listing to the database. Ensure database permissions or SUPABASE_SERVICE_ROLE_KEY are configured.'
         ),
       });
     }
 
+    const savedRows: any = await dbRes.json().catch(() => []);
+    const savedRow = Array.isArray(savedRows) ? savedRows[0] || null : null;
+    const confirmedStatus = savedRow?.status || nextStatus;
+
     return res.json({
       ok: true,
       persistedToDatabase: true,
-      status: nextStatus,
-      moderationQueued: nextStatus === 'Pending Approval',
+      status: confirmedStatus,
+      verified: savedRow?.verified ?? dbPayload.verified,
+      featured: savedRow?.featured ?? dbPayload.featured,
+      moderationQueued: confirmedStatus === 'Pending Approval',
       propertyId: cleanId,
     });
   } catch (err: any) {
     return res.status(500).json({
       ok: false,
-      error: err?.message || 'Unable to publish listing right now.',
+      error: sanitizeUpstreamErrorMessage(err?.message, 'Unable to publish listing right now.'),
     });
   }
 });
@@ -8817,9 +8858,11 @@ app.post('/api/hotels/publish', requireAuthenticatedUser, requireActiveAccount, 
   try {
     const authUser = (req as any).authUser;
     const accessToken = String((req as any).authToken || '');
+    const profile = (req as any).authProfile || (await fetchUserProfileRecord(String(authUser.id), accessToken));
     const hotel = req.body?.hotel || req.body || {};
     const cleanId = sanitizeComplianceInput(hotel.id, 120);
     const cleanName = sanitizeComplianceInput(hotel.hotelName, 120);
+    const cleanCountry = sanitizeComplianceInput(hotel.country || 'South Africa', 80);
     if (!cleanId || !cleanName) {
       return res.status(400).json({ ok: false, error: 'Hotel ID and hotelName are required.' });
     }
@@ -8830,11 +8873,39 @@ app.post('/api/hotels/publish', requireAuthenticatedUser, requireActiveAccount, 
       return res.status(503).json({ ok: false, error: 'Database persistence is not configured on the server.' });
     }
 
-    const govRow = await fetchPublicGovernanceRow().catch(() => null);
-    const autoModerate = govRow?.settings?.securityPolicies?.autoModerateListings !== undefined
-      ? Boolean(govRow.settings.securityPolicies.autoModerateListings)
-      : true;
+    const [govRow, overridesMap] = await Promise.all([
+      fetchPublicGovernanceRow().catch(() => null),
+      fetchGovernanceOverridesMap().catch(() => ({})),
+    ]);
     const superAdmin = await isVerifiedSuperAdmin(authUser, accessToken);
+    const countryConfigs: any[] = Array.isArray(govRow?.country_configs) ? govRow.country_configs : [];
+    const targetCountry = countryConfigs.find(
+      (c: any) => String(c?.name || '').toLowerCase() === cleanCountry.toLowerCase()
+    );
+    const uKey = String(profile?.username || '').toLowerCase();
+    const eKey = String(profile?.email || authUser?.email || '').toLowerCase();
+    const userOverride = (uKey && overridesMap[uKey]) || (eKey && overridesMap[eKey]) || null;
+    const effectiveRole = String(userOverride?.role || profile?.role || 'user').toLowerCase();
+    const roleControl = govRow?.role_controls?.[effectiveRole] || null;
+    const secPolicies = govRow?.settings?.securityPolicies || {};
+    const autoModerate = secPolicies.autoModerateListings !== undefined ? Boolean(secPolicies.autoModerateListings) : true;
+    const requireKyc = Boolean(secPolicies.requireKycToPublish);
+
+    const permission = evaluatePublishingPermission({
+      isSuperAdmin: superAdmin,
+      profile,
+      roleControl,
+      userOverride,
+      countryConfig: targetCountry || null,
+      requireKycToPublish: requireKyc,
+    });
+    if (!permission.allowed) {
+      return res.status(403).json({
+        ok: false,
+        error: permission.reason || 'Hotel publishing is restricted by Platform Administration.',
+      });
+    }
+
     const hotelStatus = superAdmin || !autoModerate ? 'active' : 'pending_review';
 
     const hotelRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/hotel_registrations?on_conflict=id`, {
@@ -8855,7 +8926,7 @@ app.post('/api/hotels/publish', requireAuthenticatedUser, requireActiveAccount, 
         trading_name: sanitizeComplianceInput(hotel.tradingName || cleanName, 120),
         business_email: sanitizeComplianceInput(hotel.businessEmail || authUser.email || '', 120),
         phone: sanitizeComplianceInput(hotel.phone || '', 40),
-        country: sanitizeComplianceInput(hotel.country || 'South Africa', 80),
+        country: cleanCountry,
         province: sanitizeComplianceInput(hotel.province || '', 80),
         city: sanitizeComplianceInput(hotel.city || '', 80),
         district: sanitizeComplianceInput(hotel.district || '', 80),
@@ -8882,7 +8953,7 @@ app.post('/api/hotels/publish', requireAuthenticatedUser, requireActiveAccount, 
 
     const rooms: any[] = Array.isArray(hotel.rooms) ? hotel.rooms : [];
     if (rooms.length > 0) {
-      await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/hotel_rooms?on_conflict=id`, {
+      const roomsRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/hotel_rooms?on_conflict=id`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -8906,7 +8977,14 @@ app.post('/api/hotels/publish', requireAuthenticatedUser, requireActiveAccount, 
             amenities: Array.isArray(r.amenities) ? r.amenities.slice(0, 25) : [],
           }))
         ),
-      }).catch(() => undefined);
+      });
+      if (!roomsRes.ok) {
+        const roomErrText = await roomsRes.text().catch(() => '');
+        return res.status(502).json({
+          ok: false,
+          error: sanitizeUpstreamErrorMessage(roomErrText, 'Hotel saved, but room inventory failed to persist.'),
+        });
+      }
     }
 
     return res.json({
@@ -8916,7 +8994,10 @@ app.post('/api/hotels/publish', requireAuthenticatedUser, requireActiveAccount, 
       moderationQueued: hotelStatus === 'pending_review',
     });
   } catch (err: any) {
-    return res.status(500).json({ ok: false, error: err?.message || 'Unable to save hotel registration.' });
+    return res.status(500).json({
+      ok: false,
+      error: sanitizeUpstreamErrorMessage(err?.message, 'Unable to save hotel registration.'),
+    });
   }
 });
 

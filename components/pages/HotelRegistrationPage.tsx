@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { GoogleGenAI } from '../../lib/ai';
 import { useToast } from '../../contexts/ToastContext';
 import { usePlatformState } from '../../contexts/PlatformStateContext';
+import { useAdminState } from '../../contexts/AdminStateContext';
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -191,6 +192,7 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
 }) => {
   const { addToast } = useToast();
   const { currentUser } = usePlatformState();
+  const { settings } = useAdminState();
 
   // Check if a draft already exists for Save & Resume banner
   const savedDraftRaw = typeof window !== 'undefined' ? localStorage.getItem(DRAFT_STORAGE_KEY) : null;
@@ -204,6 +206,8 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
   }, [savedDraftRaw]);
 
   const [mode, setMode] = useState<ViewMode>(initialMode || 'landing');
+  const [submittedStatus, setSubmittedStatus] = useState<PropertyStatus>(PropertyStatus.PENDING);
+  const [submittedHotelId, setSubmittedHotelId] = useState<string>('AFR-HOT-004827');
   useEffect(() => {
     if (initialMode) setMode(initialMode);
   }, [initialMode]);
@@ -1015,6 +1019,9 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
       investmentEligible: false,
     });
 
+    const shouldAutoApproveHotel =
+      Boolean(currentUser?.isSuperAdmin) || !settings.securityPolicies.autoModerateListings;
+
     const propertyRecord: Property = {
       id: hotelId,
       title: cleanName,
@@ -1044,14 +1051,14 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
       agent: {
         name: sanitizeText(companyName || cleanName, 80),
         phone: sanitizeText(`${phoneCode} ${phoneNumber}`, 30),
-        verified: true,
+        verified: Boolean(currentUser?.isSuperAdmin),
         rating: 4.9,
         reviewCount: 1,
       },
-      featured: true,
-      verified: true,
+      featured: Boolean(currentUser?.isSuperAdmin),
+      verified: Boolean(currentUser?.isSuperAdmin),
       views: 1,
-      status: PropertyStatus.ACTIVE,
+      status: shouldAutoApproveHotel ? PropertyStatus.ACTIVE : PropertyStatus.PENDING,
       dateListed: Date.now(),
       saves: 0,
       hasSolar: true,
@@ -1060,8 +1067,8 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
         verifiedDate: new Date().toISOString().split('T')[0],
         titleDeedNumber: sig,
         inspectionDate: new Date().toISOString().split('T')[0],
-        registryStatus: `Hotel Partner Verified · ${sanitizeText(businessEmail, 80)}`,
-        surveyVerified: true,
+        registryStatus: `Hotel Partner · ${sanitizeText(businessEmail, 80)}`,
+        surveyVerified: shouldAutoApproveHotel,
       },
     };
 
@@ -1101,12 +1108,14 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
           amenities: r.amenities,
         })),
         integritySignature: sig,
-        status: 'pending_review',
+        status: shouldAutoApproveHotel ? 'active' : 'pending_review',
       });
 
       const published = await publishHotelListing(stayProfile, propertyRecord);
       onPublishHotel?.(stayProfile, published);
 
+      setSubmittedStatus(published.status);
+      setSubmittedHotelId(published.id || hotelId);
       setStageErrors([]);
       localStorage.removeItem(DRAFT_STORAGE_KEY);
       setMode('submitted');
@@ -1371,6 +1380,7 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
   // VIEW 3: SUBMISSION & VERIFICATION DASHBOARD (Sections 40 & 41)
   // ---------------------------------------------------------------------------
   if (mode === 'submitted') {
+    const isLiveNow = submittedStatus === PropertyStatus.ACTIVE;
     return (
       <div className="min-h-screen bg-[#FAF8F5] dark:bg-slate-950 text-slate-900 dark:text-slate-100 py-12 px-4 sm:px-6 lg:px-10">
         <div className="max-w-5xl mx-auto space-y-8">
@@ -1381,15 +1391,17 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
                   Owner Confirmation
                 </p>
                 <h1 className="text-3xl sm:text-4xl font-bold font-heading text-white mt-1">
-                  Your hotel is ready for review
+                  {isLiveNow ? 'Your hotel is live on AfriEstate' : 'Your hotel is ready for review'}
                 </h1>
                 <p className="text-sm text-slate-300 mt-2">
-                  Your registration for <strong className="text-white">{hotelName}</strong> has been successfully submitted to AfriEstate.
+                  {isLiveNow
+                    ? <>Your registration for <strong className="text-white">{hotelName}</strong> has been published to Stays &amp; Accommodation.</>
+                    : <>Your registration for <strong className="text-white">{hotelName}</strong> has been submitted for AfriEstate moderation review.</>}
                 </p>
               </div>
               <div className="rounded-xl bg-white/10 border border-white/15 px-5 py-3.5 text-right">
                 <p className="text-[11px] uppercase tracking-wider text-slate-300">Registration ID</p>
-                <p className="text-lg font-bold font-mono tabular-nums text-amber-300">AFR-HOT-004827</p>
+                <p className="text-lg font-bold font-mono tabular-nums text-amber-300">{submittedHotelId}</p>
               </div>
             </div>
 
@@ -1398,14 +1410,18 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
                 <ClockIcon className="w-5 h-5 text-amber-300 shrink-0" />
                 <div>
                   <p className="text-xs text-slate-300">Status</p>
-                  <p className="font-semibold text-white">Verification in progress · UNDER REVIEW</p>
+                  <p className="font-semibold text-white">
+                    {isLiveNow ? 'Published · LIVE ON MARKETPLACE' : 'Verification in progress · UNDER REVIEW'}
+                  </p>
                 </div>
               </div>
               <div className="flex items-center gap-3">
                 <ShieldCheckIcon className="w-5 h-5 text-emerald-300 shrink-0" />
                 <div>
-                  <p className="text-xs text-slate-300">Estimated review window</p>
-                  <p className="font-semibold font-mono text-white">24–72 hours</p>
+                  <p className="text-xs text-slate-300">{isLiveNow ? 'Marketplace Visibility' : 'Estimated review window'}</p>
+                  <p className="font-semibold font-mono text-white">
+                    {isLiveNow ? 'Immediate Guest Discovery' : '24–72 hours'}
+                  </p>
                 </div>
               </div>
             </div>
@@ -1418,8 +1434,8 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
                 <h2 className="text-lg font-bold font-heading text-slate-900 dark:text-white">
                   PROPERTY VERIFICATION
                 </h2>
-                <span className="font-mono text-xs font-bold text-amber-700 dark:text-amber-300">
-                  UNDER REVIEW
+                <span className={`font-mono text-xs font-bold ${isLiveNow ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                  {isLiveNow ? 'ACTIVE' : 'UNDER REVIEW'}
                 </span>
               </div>
               <div className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">

@@ -47,10 +47,7 @@ const ServiceListingFormModal: React.FC<ServiceListingFormModalProps> = ({
     setServiceType('none');
     onClose();
     if (published && onListingPublished) {
-      const normalized = settings.securityPolicies.autoModerateListings
-        ? { ...published, status: PropertyStatus.PENDING }
-        : published;
-      onListingPublished(normalized, targetRoute);
+      onListingPublished(published, targetRoute);
     }
   };
 

@@ -5,12 +5,15 @@ import {
   ALLOWED_OPENROUTER_MODELS,
   ALLOWED_VIDEO_MODELS,
   computeAuthoritativeStayTotals,
+  evaluatePublishingPermission,
+  formatUpstreamDbErrorMessage,
   isVerifiedSuperAdminProfile,
   mapOpenAiModel,
   mapOpenRouterModel,
   mapVideoModel,
   rejectRawCardSensitiveFields,
   resolveClientBucketIp,
+  resolveListingModerationStatus,
 } from '../lib/serverSecurityCore.ts';
 import { escapeCsvCell, sanitizeSafeUrl } from '../lib/security.ts';
 
@@ -120,3 +123,142 @@ test('sanitizeSafeUrl blocks XSS schemes and escapeCsvCell neutralizes spreadshe
   assert.equal(escapeCsvCell('+SUM(A1:A2)'), '"\'+SUM(A1:A2)"');
   assert.equal(escapeCsvCell('Cape Town, SA'), '"Cape Town, SA"');
 });
+
+test('resolveListingModerationStatus allows Super Admin transitions and guards owner submissions', () => {
+  assert.equal(
+    resolveListingModerationStatus({
+      requestedStatus: 'Pending Approval',
+      existingStatus: 'Active',
+      isSuperAdmin: true,
+      autoModerateListings: true,
+    }),
+    'Pending Approval'
+  );
+  assert.equal(
+    resolveListingModerationStatus({
+      requestedStatus: 'Expired',
+      existingStatus: 'Active',
+      isSuperAdmin: true,
+      autoModerateListings: false,
+    }),
+    'Expired'
+  );
+  assert.equal(
+    resolveListingModerationStatus({
+      requestedStatus: 'Active',
+      existingStatus: 'Pending Approval',
+      isSuperAdmin: true,
+      autoModerateListings: true,
+    }),
+    'Active'
+  );
+  assert.equal(
+    resolveListingModerationStatus({
+      requestedStatus: 'Active',
+      existingStatus: null,
+      isSuperAdmin: false,
+      autoModerateListings: true,
+    }),
+    'Pending Approval'
+  );
+  assert.equal(
+    resolveListingModerationStatus({
+      requestedStatus: 'Pending Approval',
+      existingStatus: null,
+      isSuperAdmin: false,
+      autoModerateListings: false,
+    }),
+    'Active'
+  );
+  assert.equal(
+    resolveListingModerationStatus({
+      requestedStatus: 'Draft',
+      existingStatus: null,
+      isSuperAdmin: false,
+      autoModerateListings: true,
+    }),
+    'Draft'
+  );
+  assert.equal(
+    resolveListingModerationStatus({
+      requestedStatus: 'Sold',
+      existingStatus: 'Active',
+      isSuperAdmin: false,
+      autoModerateListings: true,
+    }),
+    'Sold'
+  );
+});
+
+test('formatUpstreamDbErrorMessage extracts readable Supabase errors and redacts tokens', () => {
+  const jsonErr = formatUpstreamDbErrorMessage(
+    '{"code":"42501","message":"new row violates row-level security policy","hint":"Sign in as owner"}',
+    'Save failed'
+  );
+  assert.equal(jsonErr.includes('{'), false);
+  assert.equal(jsonErr.includes('row-level security policy'), true);
+  assert.equal(jsonErr.includes('Sign in as owner'), true);
+
+  const redacted = formatUpstreamDbErrorMessage('Auth failed Bearer eyJhbGciOiJIUzI1NiJ9.secret?apikey=mykey');
+  assert.equal(redacted.includes('eyJhbGciOiJIUzI1NiJ9'), false);
+  assert.equal(redacted.includes('mykey'), false);
+});
+
+test('evaluatePublishingPermission enforces governance overrides, role policies, countries, and KYC', () => {
+  assert.equal(
+    evaluatePublishingPermission({
+      isSuperAdmin: true,
+      profile: { can_publish: false, status: 'Suspended' },
+      countryConfig: { name: 'Kenya', enabled: false },
+      requireKycToPublish: true,
+    }).allowed,
+    true
+  );
+
+  assert.equal(
+    evaluatePublishingPermission({
+      isSuperAdmin: false,
+      profile: { can_publish: false, status: 'Active' },
+    }).allowed,
+    false
+  );
+
+  assert.equal(
+    evaluatePublishingPermission({
+      isSuperAdmin: false,
+      profile: { can_publish: true, status: 'Active' },
+      userOverride: { status: 'Restricted' },
+    }).allowed,
+    false
+  );
+
+  assert.equal(
+    evaluatePublishingPermission({
+      isSuperAdmin: false,
+      profile: { can_publish: true, status: 'Active' },
+      roleControl: { canPublishListings: false },
+    }).allowed,
+    false
+  );
+
+  assert.equal(
+    evaluatePublishingPermission({
+      isSuperAdmin: false,
+      profile: { can_publish: true, status: 'Active', kyc_status: 'Pending', is_verified: false },
+      roleControl: { canPublishListings: true, requiresKycApproval: true },
+    }).allowed,
+    false
+  );
+
+  assert.equal(
+    evaluatePublishingPermission({
+      isSuperAdmin: false,
+      profile: { can_publish: true, status: 'Active', kyc_status: 'Approved' },
+      roleControl: { canPublishListings: true, requiresKycApproval: true },
+      countryConfig: { name: 'South Africa', enabled: true },
+      requireKycToPublish: true,
+    }).allowed,
+    true
+  );
+});
+

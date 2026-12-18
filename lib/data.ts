@@ -105,15 +105,31 @@ const mergePublishedWithBase = (base: Property[]): Property[] => {
     return Array.from(mergedMap.values()).sort((a, b) => (b.dateListed || 0) - (a.dateListed || 0));
 };
 
-// --- Helper for handling Supabase errors ---
+// --- Helper for formatting & handling Supabase / API errors ---
+const formatClientDbError = (error: unknown, fallback = 'Operation failed. Please try again.'): string => {
+    if (!error) return fallback;
+    let raw = '';
+    if (typeof error === 'string') {
+        raw = error.trim();
+    } else if (typeof error === 'object') {
+        const obj = error as Record<string, unknown>;
+        const msg = typeof obj.message === 'string' ? obj.message.trim() : '';
+        const err = typeof obj.error === 'string' ? obj.error.trim() : '';
+        const details = typeof obj.details === 'string' ? obj.details.trim() : '';
+        const hint = typeof obj.hint === 'string' ? obj.hint.trim() : '';
+        raw = [msg || err, details !== msg ? details : '', hint !== msg && hint !== details ? hint : '']
+            .filter(Boolean)
+            .join(' — ');
+    }
+    if (!raw) return fallback;
+    // Strip trailing [HTTP xxx from /api/...] noise when already friendly, while preserving useful message
+    const cleaned = raw.replace(/\s*\[HTTP\s+\d+[^\]]*\]\s*$/i, '').trim();
+    return cleaned || fallback;
+};
+
 const handleError = (error: any, message: string) => {
     if (error) {
-        let errorMessage = 'Unknown error';
-        if (typeof error === 'string') {
-            errorMessage = error;
-        } else if (error && typeof error === 'object') {
-            errorMessage = error.message || error.details || error.hint || JSON.stringify(error);
-        }
+        const errorMessage = formatClientDbError(error, 'Unknown error');
 
         // Downgrade network errors to warnings for cleaner console in demo/offline mode
         const isNetworkError = errorMessage.includes('Failed to fetch') || 
@@ -339,6 +355,23 @@ export const getProperties = async (_excludeMock = true): Promise<Property[]> =>
     }
 };
 
+const resolveClientPropertyStatus = (rawStatus: unknown, fallback: PropertyStatus): PropertyStatus => {
+    switch (String(rawStatus || '').trim()) {
+        case PropertyStatus.ACTIVE:
+            return PropertyStatus.ACTIVE;
+        case PropertyStatus.DRAFT:
+            return PropertyStatus.DRAFT;
+        case PropertyStatus.SOLD:
+            return PropertyStatus.SOLD;
+        case PropertyStatus.EXPIRED:
+            return PropertyStatus.EXPIRED;
+        case PropertyStatus.PENDING:
+            return PropertyStatus.PENDING;
+        default:
+            return fallback;
+    }
+};
+
 export const upsertPublishedProperty = async (
     property: Property,
     options?: { preserveModerationFlags?: boolean }
@@ -347,27 +380,66 @@ export const upsertPublishedProperty = async (
 
     if (options?.preserveModerationFlags) {
         const preserved: Property = { ...property };
+        if (isSupabaseConfigured) {
+            const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+            if (sessionData?.session?.access_token) {
+                try {
+                    const apiRes = await fetchJsonStrict<{
+                        ok: boolean;
+                        status?: string;
+                        verified?: boolean;
+                        featured?: boolean;
+                    }>('/api/listings/publish', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        timeoutMs: 15_000,
+                        body: JSON.stringify({ property: preserved }),
+                    });
+                    if (apiRes?.ok) {
+                        const syncedRecord: Property = {
+                            ...preserved,
+                            status: resolveClientPropertyStatus(apiRes.status, preserved.status),
+                            verified: typeof apiRes.verified === 'boolean' ? apiRes.verified : preserved.verified,
+                            featured: typeof apiRes.featured === 'boolean' ? apiRes.featured : preserved.featured,
+                        };
+                        const nextLocal = [syncedRecord, ...existingLocal.filter((p) => String(p.id) !== String(syncedRecord.id))];
+                        writeLocalJson(PUBLISHED_PROPERTIES_KEY, nextLocal);
+                        return syncedRecord;
+                    }
+                } catch (apiErr: any) {
+                    const msg = String(apiErr?.message || '');
+                    if (
+                        msg.includes('HTTP 400') ||
+                        msg.includes('HTTP 401') ||
+                        msg.includes('HTTP 403') ||
+                        msg.includes('KYC') ||
+                        msg.includes('paused') ||
+                        msg.includes('permission')
+                    ) {
+                        throw new Error(formatClientDbError(apiErr, 'Failed to sync listing moderation update.'));
+                    }
+                }
+            }
+        }
         const nextLocal = [preserved, ...existingLocal.filter((p) => String(p.id) !== String(preserved.id))];
         writeLocalJson(PUBLISHED_PROPERTIES_KEY, nextLocal);
         return preserved;
     }
 
+    const sanitizedStatus = resolveClientPropertyStatus(property.status, PropertyStatus.PENDING);
     const sanitized: Property = {
         ...property,
         featured: false,
         verified: false,
-        status:
-            property.status === PropertyStatus.DRAFT
-                ? PropertyStatus.DRAFT
-                : property.status === PropertyStatus.ACTIVE
-                ? PropertyStatus.ACTIVE
-                : PropertyStatus.PENDING,
+        status: sanitizedStatus,
         verificationDetails: property.verificationDetails
             ? {
                   ...property.verificationDetails,
                   registryStatus:
-                      property.status === PropertyStatus.ACTIVE
+                      sanitizedStatus === PropertyStatus.ACTIVE
                           ? 'Active Listing'
+                          : sanitizedStatus === PropertyStatus.DRAFT
+                          ? 'Private Draft'
                           : 'Pending Platform Moderation',
               }
             : undefined,
@@ -384,6 +456,8 @@ export const upsertPublishedProperty = async (
                 ok: boolean;
                 persistedToDatabase?: boolean;
                 status?: string;
+                verified?: boolean;
+                featured?: boolean;
             }>('/api/listings/publish', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -392,37 +466,40 @@ export const upsertPublishedProperty = async (
             });
 
             if (apiRes?.ok) {
-                const resolvedStatus =
-                    apiRes.status === PropertyStatus.ACTIVE
-                        ? PropertyStatus.ACTIVE
-                        : apiRes.status === PropertyStatus.DRAFT
-                        ? PropertyStatus.DRAFT
-                        : PropertyStatus.PENDING;
-                const finalRecord: Property = { ...sanitized, status: resolvedStatus };
+                const resolvedStatus = resolveClientPropertyStatus(apiRes.status, sanitizedStatus);
+                const finalRecord: Property = {
+                    ...sanitized,
+                    status: resolvedStatus,
+                    verified: typeof apiRes.verified === 'boolean' ? apiRes.verified : sanitized.verified,
+                    featured: typeof apiRes.featured === 'boolean' ? apiRes.featured : sanitized.featured,
+                };
                 const nextLocal = [finalRecord, ...existingLocal.filter((p) => String(p.id) !== String(finalRecord.id))];
                 writeLocalJson(PUBLISHED_PROPERTIES_KEY, nextLocal);
                 return finalRecord;
             }
         } catch (apiErr: any) {
             const msg = String(apiErr?.message || '');
-            // Re-throw explicit auth, validation, or governance blocks directly to the UI
+            // Re-throw explicit auth, validation, governance, or server 500 blocks directly to the UI
             if (
                 msg.includes('HTTP 400') ||
                 msg.includes('HTTP 401') ||
                 msg.includes('HTTP 403') ||
+                msg.includes('HTTP 500') ||
                 msg.includes('KYC') ||
                 msg.includes('paused') ||
-                msg.includes('permission')
+                msg.includes('permission') ||
+                msg.includes('restricted') ||
+                msg.includes('suspended')
             ) {
-                throw apiErr;
+                throw new Error(formatClientDbError(apiErr, 'Unable to publish listing.'));
             }
-            // Fall through to direct Supabase write on transient 502/503
+            // Fall through to direct Supabase write on transient 502/503/network failures
         }
     }
 
+    await saveProperties([sanitized]);
     const nextLocal = [sanitized, ...existingLocal.filter((p) => String(p.id) !== String(sanitized.id))];
     writeLocalJson(PUBLISHED_PROPERTIES_KEY, nextLocal);
-    await saveProperties([sanitized]);
     return sanitized;
 };
 
@@ -468,7 +545,8 @@ export const publishCarRental = async (
         image_url?: string;
         images?: string[];
     },
-    currentUser: User
+    currentUser: User,
+    options?: { autoModerateListings?: boolean; isSuperAdmin?: boolean }
 ): Promise<Property> => {
     const isForSale = payload.listing_mode === 'sale';
     if (!currentUser?.id) {
@@ -485,9 +563,10 @@ export const publishCarRental = async (
         : []);
     const imgUrl = cleanGallery[0] || sanitizeSafeUrl(payload.image_url, defaultImg);
     const resolvedImages = cleanGallery.length > 0 ? cleanGallery : [imgUrl];
+    const shouldAutoApprove = Boolean(options?.isSuperAdmin) || options?.autoModerateListings === false;
 
     try {
-        const { error } = await supabase.from('car_rentals').insert([{
+        await supabase.from('car_rentals').insert([{
             owner_id: currentUser.id,
             user_id: currentUser.username || currentUser.id,
             business_name: payload.business_name,
@@ -513,13 +592,10 @@ export const publishCarRental = async (
             currency: payload.currency,
             description: payload.description,
             images: resolvedImages,
-            status: 'pending_review',
+            status: shouldAutoApprove ? 'active' : 'pending_review',
         }]);
-        if (error) {
-            handleError(error, 'persisting vehicle listing');
-        }
-    } catch (e) {
-        handleError(e, 'persisting vehicle listing');
+    } catch {
+        // Unified canonical persistence handled by upsertPublishedProperty below
     }
 
     const newProperty: Property = {
@@ -568,7 +644,7 @@ export const publishCarRental = async (
         featured: false,
         verified: false,
         views: 1,
-        status: PropertyStatus.PENDING,
+        status: shouldAutoApprove ? PropertyStatus.ACTIVE : PropertyStatus.PENDING,
         dateListed: Date.now(),
         saves: 0,
     };
@@ -596,12 +672,14 @@ export const publishWellnessService = async (
         image_url?: string;
         images?: string[];
     },
-    currentUser: User
+    currentUser: User,
+    options?: { autoModerateListings?: boolean; isSuperAdmin?: boolean }
 ): Promise<Property> => {
     if (!currentUser?.id) {
         throw new Error('Authentication required to publish a wellness listing.');
     }
     const id = `well_${Date.now().toString(36)}`;
+    const shouldAutoApprove = Boolean(options?.isSuperAdmin) || options?.autoModerateListings === false;
 
     const cleanGallery = (payload.images && payload.images.length > 0
         ? payload.images.map((u) => sanitizeSafeUrl(u, '')).filter(Boolean)
@@ -615,7 +693,7 @@ export const publishWellnessService = async (
             user_id: currentUser.username || currentUser.id,
             ...payload,
             images: resolvedImages,
-            status: 'pending_review',
+            status: shouldAutoApprove ? 'active' : 'pending_review',
         }]);
     } catch {
         // Proceed with unified synced store
@@ -661,7 +739,7 @@ export const publishWellnessService = async (
         featured: false,
         verified: false,
         views: 1,
-        status: PropertyStatus.PENDING,
+        status: shouldAutoApprove ? PropertyStatus.ACTIVE : PropertyStatus.PENDING,
         dateListed: Date.now(),
         saves: 0,
     };
@@ -682,7 +760,8 @@ export const publishAccommodationService = async (
         description: string;
         image_url?: string;
     },
-    currentUser: User
+    currentUser: User,
+    options?: { autoModerateListings?: boolean; isSuperAdmin?: boolean }
 ): Promise<Property> => {
     if (!currentUser?.id) {
         throw new Error('Authentication required to publish an accommodation listing.');
@@ -691,13 +770,14 @@ export const publishAccommodationService = async (
     const isLongTermApartment = payload.accommodation_type === 'apartment';
     const propType = payload.accommodation_type === 'hotel' ? PropertyType.HOTEL : PropertyType.SHORT_TERM_RENTAL;
     const imgUrl = sanitizeSafeUrl(payload.image_url, '/images/photo-1600596542815-ffad4c1539a9.avif');
+    const shouldAutoApprove = Boolean(options?.isSuperAdmin) || options?.autoModerateListings === false;
 
     try {
         await supabase.from('accommodation_services').insert({
             owner_id: currentUser.id,
             ...payload,
             images: [imgUrl],
-            status: 'pending_review',
+            status: shouldAutoApprove ? 'active' : 'pending_review',
         });
     } catch {
         // Proceed with unified store
@@ -780,7 +860,7 @@ export const publishAccommodationService = async (
         featured: false,
         verified: false,
         views: 1,
-        status: PropertyStatus.PENDING,
+        status: shouldAutoApprove ? PropertyStatus.ACTIVE : PropertyStatus.PENDING,
         dateListed: Date.now(),
         saves: 0,
     };
@@ -843,7 +923,7 @@ export const saveProperties = async (properties: Property[]): Promise<void> => {
             verified: false,
             smart_contract_ready: false,
             views: 0,
-            status: p.status === PropertyStatus.DRAFT ? PropertyStatus.DRAFT : PropertyStatus.PENDING,
+            status: resolveClientPropertyStatus(p.status, PropertyStatus.PENDING),
             date_listed: p.dateListed || Date.now(),
             saves: 0,
             purchase_price: p.purchasePrice || null,
@@ -878,11 +958,8 @@ export const saveProperties = async (properties: Property[]): Promise<void> => {
         const { error } = await supabase.from('properties').upsert(dbProperties);
         if (error) throw error;
     } catch (error: any) {
-        const msg = String(error?.message || '');
         handleError(error, 'upserting properties');
-        if (msg.includes('row-level security') || msg.includes('Authentication required')) {
-            throw error;
-        }
+        throw new Error(formatClientDbError(error, 'Unable to save property listing to the database.'));
     }
 };
 
@@ -1884,60 +1961,71 @@ export const saveHotelRegistration = async (payload: HotelRegistrationPayload): 
             if (apiRes?.ok) return;
         } catch (apiErr: any) {
             const msg = String(apiErr?.message || '');
-            if (msg.includes('HTTP 400') || msg.includes('HTTP 401') || msg.includes('HTTP 403')) {
-                throw apiErr;
+            if (
+                msg.includes('HTTP 400') ||
+                msg.includes('HTTP 401') ||
+                msg.includes('HTTP 403') ||
+                msg.includes('HTTP 500') ||
+                msg.includes('KYC') ||
+                msg.includes('paused') ||
+                msg.includes('restricted') ||
+                msg.includes('suspended')
+            ) {
+                throw new Error(formatClientDbError(apiErr, 'Unable to submit hotel registration.'));
             }
         }
     }
 
-    try {
-        const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
-        await supabase.from('hotel_registrations').upsert({
-            id: payload.id,
-            owner_id: authData?.user?.id || null,
-            hotel_name: payload.hotelName,
-            hotel_type: payload.hotelType,
-            star_rating: payload.starRating,
-            company_name: payload.companyName,
-            trading_name: payload.tradingName,
-            business_email: payload.businessEmail,
-            phone: payload.phone,
-            country: payload.country,
-            province: payload.province,
-            city: payload.city,
-            district: payload.district,
-            street: payload.street,
-            postal: payload.postal,
-            base_currency: payload.baseCurrency,
-            check_in_time: payload.checkInTime,
-            check_out_time: payload.checkOutTime,
-            cancellation_policy: payload.cancellationPolicy,
-            gallery_images: payload.galleryImages,
-            amenities: payload.amenities,
-            integrity_signature: payload.integritySignature,
-            status: payload.status,
-        });
+    const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+    const { error: hotelErr } = await supabase.from('hotel_registrations').upsert({
+        id: payload.id,
+        owner_id: authData?.user?.id || null,
+        hotel_name: payload.hotelName,
+        hotel_type: payload.hotelType,
+        star_rating: payload.starRating,
+        company_name: payload.companyName,
+        trading_name: payload.tradingName,
+        business_email: payload.businessEmail,
+        phone: payload.phone,
+        country: payload.country,
+        province: payload.province,
+        city: payload.city,
+        district: payload.district,
+        street: payload.street,
+        postal: payload.postal,
+        base_currency: payload.baseCurrency,
+        check_in_time: payload.checkInTime,
+        check_out_time: payload.checkOutTime,
+        cancellation_policy: payload.cancellationPolicy,
+        gallery_images: payload.galleryImages,
+        amenities: payload.amenities,
+        integrity_signature: payload.integritySignature,
+        status: payload.status,
+    });
+    if (hotelErr) {
+        throw new Error(formatClientDbError(hotelErr, 'Failed to save hotel registration record.'));
+    }
 
-        if (payload.rooms.length > 0) {
-            await supabase.from('hotel_rooms').upsert(
-                payload.rooms.map((r) => ({
-                    id: `${payload.id}_${r.id}`,
-                    hotel_id: payload.id,
-                    name: r.name,
-                    category: r.category,
-                    bed_config: r.bedConfig,
-                    max_adults: r.maxAdults,
-                    max_children: r.maxChildren,
-                    size_sqm: r.sizeSqm,
-                    view_type: r.viewType,
-                    available_count: r.availableCount,
-                    base_rate: r.baseRate,
-                    amenities: r.amenities,
-                }))
-            );
+    if (payload.rooms.length > 0) {
+        const { error: roomErr } = await supabase.from('hotel_rooms').upsert(
+            payload.rooms.map((r) => ({
+                id: `${payload.id}_${r.id}`,
+                hotel_id: payload.id,
+                name: r.name,
+                category: r.category,
+                bed_config: r.bedConfig,
+                max_adults: r.maxAdults,
+                max_children: r.maxChildren,
+                size_sqm: r.sizeSqm,
+                view_type: r.viewType,
+                available_count: r.availableCount,
+                base_rate: r.baseRate,
+                amenities: r.amenities,
+            }))
+        );
+        if (roomErr) {
+            throw new Error(formatClientDbError(roomErr, 'Hotel saved, but room inventory failed to sync.'));
         }
-    } catch {
-        // Local persistence preserved in offline preview mode
     }
 };
 

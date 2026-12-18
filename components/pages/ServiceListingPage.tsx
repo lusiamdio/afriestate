@@ -64,10 +64,7 @@ const ServiceListingPage: React.FC<ServiceListingPageProps> = ({
     targetRoute: 'rent-a-car' | 'find-wellness'
   ) => {
     if (published) {
-      const normalized = settings.securityPolicies.autoModerateListings
-        ? { ...published, status: PropertyStatus.PENDING }
-        : published;
-      onListingPublished(normalized, targetRoute);
+      onListingPublished(published, targetRoute);
     }
   };
 

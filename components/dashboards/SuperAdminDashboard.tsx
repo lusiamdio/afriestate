@@ -91,7 +91,7 @@ interface SuperAdminDashboardProps {
   tourRequests?: TourRequest[];
   messages?: Message[];
   currentUser?: User | null;
-  onUpdateProperty?: (property: Property) => void;
+  onUpdateProperty?: (property: Property) => Promise<void> | void;
   onDeleteProperty?: (propertyId: string) => void;
   onNavigatePublicPage?: (page: string) => void;
 }
@@ -1056,17 +1056,26 @@ export default function SuperAdminDashboard({
     setNewAccountForm({ name: '', email: '', phone: '', country: 'South Africa', roleKey: 'agent', agency: '' });
   };
 
-  const handleListingAction = (
+  const handleListingAction = async (
     item: UnifiedListingRow,
     action: 'approve' | 'verify' | 'feature' | 'flag' | 'hide' | 'restore' | 'delete'
   ) => {
+    const syncPropertyUpdate = async (updated: Property) => {
+      if (!onUpdateProperty) return;
+      try {
+        await onUpdateProperty(updated);
+      } catch (err: any) {
+        addToast(err?.message || `Unable to sync "${item.title}" update to the database.`, 'error');
+      }
+    };
+
     if (action === 'approve') {
       upsertListingOverride(
         { id: item.id, status: PropertyStatus.ACTIVE, verified: true, hidden: false },
         `Approved and published "${item.title}" (${item.country}).`
       );
-      if (item.sourceRef && onUpdateProperty) {
-        onUpdateProperty({ ...item.sourceRef, status: PropertyStatus.ACTIVE, verified: true });
+      if (item.sourceRef) {
+        void syncPropertyUpdate({ ...item.sourceRef, status: PropertyStatus.ACTIVE, verified: true });
       }
       void syncAdminPropertyReviewRpc({
         propertyId: item.id,
@@ -1081,8 +1090,8 @@ export default function SuperAdminDashboard({
         { id: item.id, verified: nextVerified },
         `${nextVerified ? 'Verified' : 'Removed verification badge from'} "${item.title}".`
       );
-      if (item.sourceRef && onUpdateProperty) {
-        onUpdateProperty({ ...item.sourceRef, verified: nextVerified });
+      if (item.sourceRef) {
+        void syncPropertyUpdate({ ...item.sourceRef, verified: nextVerified });
       }
       void syncAdminPropertyReviewRpc({
         propertyId: item.id,
@@ -1096,8 +1105,8 @@ export default function SuperAdminDashboard({
         { id: item.id, featured: nextFeatured },
         `${nextFeatured ? 'Featured' : 'Unfeatured'} "${item.title}" in homepage spotlight.`
       );
-      if (item.sourceRef && onUpdateProperty) {
-        onUpdateProperty({ ...item.sourceRef, featured: nextFeatured });
+      if (item.sourceRef) {
+        void syncPropertyUpdate({ ...item.sourceRef, featured: nextFeatured });
       }
       void syncAdminPropertyReviewRpc({
         propertyId: item.id,
@@ -1110,8 +1119,8 @@ export default function SuperAdminDashboard({
         { id: item.id, status: PropertyStatus.PENDING, verified: false },
         `Flagged "${item.title}" for compliance review.`
       );
-      if (item.sourceRef && onUpdateProperty) {
-        onUpdateProperty({ ...item.sourceRef, status: PropertyStatus.PENDING, verified: false });
+      if (item.sourceRef) {
+        void syncPropertyUpdate({ ...item.sourceRef, status: PropertyStatus.PENDING, verified: false });
       }
       void syncAdminPropertyReviewRpc({
         propertyId: item.id,
@@ -1122,8 +1131,8 @@ export default function SuperAdminDashboard({
       addToast(`"${item.title}" moved to Pending Review.`, 'info');
     } else if (action === 'hide') {
       upsertListingOverride({ id: item.id, hidden: true, status: PropertyStatus.EXPIRED }, `Unpublished "${item.title}" from public feeds.`);
-      if (item.sourceRef && onUpdateProperty) {
-        onUpdateProperty({ ...item.sourceRef, status: PropertyStatus.EXPIRED });
+      if (item.sourceRef) {
+        void syncPropertyUpdate({ ...item.sourceRef, status: PropertyStatus.EXPIRED });
       }
       void syncAdminPropertyReviewRpc({
         propertyId: item.id,
@@ -1132,8 +1141,8 @@ export default function SuperAdminDashboard({
       addToast(`"${item.title}" hidden from public pages.`, 'info');
     } else if (action === 'restore') {
       upsertListingOverride({ id: item.id, hidden: false, status: PropertyStatus.ACTIVE }, `Restored "${item.title}" to public feeds.`);
-      if (item.sourceRef && onUpdateProperty) {
-        onUpdateProperty({ ...item.sourceRef, status: PropertyStatus.ACTIVE });
+      if (item.sourceRef) {
+        void syncPropertyUpdate({ ...item.sourceRef, status: PropertyStatus.ACTIVE });
       }
       void syncAdminPropertyReviewRpc({
         propertyId: item.id,
@@ -1149,7 +1158,7 @@ export default function SuperAdminDashboard({
     }
   };
 
-  const handleSaveListingPrice = (item: UnifiedListingRow) => {
+  const handleSaveListingPrice = async (item: UnifiedListingRow) => {
     const numeric = Number(editingPriceValue);
     if (!Number.isFinite(numeric) || numeric <= 0) {
       addToast('Enter a valid positive price value.', 'error');
@@ -1160,7 +1169,12 @@ export default function SuperAdminDashboard({
       `Updated price of "${item.title}" to ${formatMoney(numeric)}.`
     );
     if (item.sourceRef && onUpdateProperty) {
-      onUpdateProperty({ ...item.sourceRef, price: numeric });
+      try {
+        await onUpdateProperty({ ...item.sourceRef, price: numeric });
+      } catch (err: any) {
+        addToast(err?.message || `Unable to sync price update for "${item.title}".`, 'error');
+        return;
+      }
     }
     setEditingPriceValue('');
     addToast(`Price updated across platform for "${item.title}".`, 'success');

@@ -20,7 +20,7 @@ import {
 interface PropertyFormModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (property: Property) => void;
+  onSave: (property: Property) => Promise<void> | void;
   propertyToEdit: Property | null;
   currentUser: User;
   initialListingType?: ListingType;
@@ -80,6 +80,7 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
     const [property, setProperty] = useState(emptyProperty);
     const [isGenerating, setIsGenerating] = useState(false);
     const [isListening, setIsListening] = useState(false);
+    const [isSaving, setIsSaving] = useState(false);
     const [formError, setFormError] = useState<string | null>(null);
     const { currency } = useCurrency();
     const { addToast } = useToast();
@@ -216,7 +217,7 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
         }
     };
 
-    const handleSubmit = (e: React.FormEvent) => {
+    const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         setFormError(null);
 
@@ -288,6 +289,8 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
           Boolean(currentUser.isSuperAdmin) || !settings.securityPolicies.autoModerateListings;
         const resolvedStatus = isDraft
           ? PropertyStatus.DRAFT
+          : propertyToEdit?.status === PropertyStatus.ACTIVE
+          ? PropertyStatus.ACTIVE
           : shouldAutoApprove
           ? PropertyStatus.ACTIVE
           : PropertyStatus.PENDING;
@@ -322,15 +325,14 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
             verificationDetails: propertyToEdit?.verificationDetails,
         };
 
-        addToast(
-          isDraft
-            ? `"${cleanTitle}" saved as a private draft.`
-            : resolvedStatus === PropertyStatus.ACTIVE
-            ? `"${cleanTitle}" published live on AfriEstate.`
-            : `"${cleanTitle}" submitted for moderation review before live release.`,
-          'success'
-        );
-        onSave(propertyData);
+        setIsSaving(true);
+        try {
+            await onSave(propertyData);
+        } catch (err: any) {
+            setFormError(err?.message || 'Unable to save listing right now. Please try again.');
+        } finally {
+            setIsSaving(false);
+        }
     };
 
     if (!isOpen) return null;
@@ -563,8 +565,10 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                       XSS Sanitized &amp; Integrity Signed
                     </span>
                     <div className="flex space-x-3">
-                         <button type="button" onClick={onClose} className="bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-5 py-2.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-600">Cancel</button>
-                         <button type="submit" className="bg-[#0B1F1A] hover:bg-emerald-900 text-[#C9A35D] border border-[#C9A35D]/50 px-6 py-2.5 rounded-xl font-bold transition-colors text-xs uppercase tracking-wider">Publish Live Listing</button>
+                         <button type="button" onClick={onClose} disabled={isSaving} className="bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-5 py-2.5 rounded-xl text-xs font-semibold border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-600 disabled:opacity-60">Cancel</button>
+                         <button type="submit" disabled={isSaving} className="bg-[#0B1F1A] hover:bg-emerald-900 text-[#C9A35D] border border-[#C9A35D]/50 px-6 py-2.5 rounded-xl font-bold transition-colors text-xs uppercase tracking-wider disabled:opacity-60">
+                           {isSaving ? 'Publishing...' : propertyToEdit ? 'Save Listing Changes' : 'Publish Live Listing'}
+                         </button>
                     </div>
                 </footer>
             </form>

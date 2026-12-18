@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { ShieldCheckIcon } from '@heroicons/react/24/outline';
 import { publishWellnessService } from '../lib/data';
-import type { Property, User } from '../types';
+import { PropertyStatus, type Property, type User } from '../types';
 import { useToast } from '../contexts/ToastContext';
+import { useAdminState } from '../contexts/AdminStateContext';
 import ImageDropzoneUploader, { type PresetImageOption } from './ImageDropzoneUploader';
 import {
   assertCanPublish,
@@ -27,6 +28,7 @@ const WELLNESS_IMAGES: PresetImageOption[] = [
 
 const WellnessListingForm: React.FC<WellnessListingFormProps> = ({ currentUser, onSuccess, onBack }) => {
   const { addToast } = useToast();
+  const { settings } = useAdminState();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [uploadedImages, setUploadedImages] = useState<string[]>([WELLNESS_IMAGES[0].url]);
@@ -85,18 +87,24 @@ const WellnessListingForm: React.FC<WellnessListingFormProps> = ({ currentUser, 
           image_url: gallery[0],
           images: gallery,
         },
-        currentUser
+        currentUser,
+        {
+          autoModerateListings: settings.securityPolicies.autoModerateListings,
+          isSuperAdmin: Boolean(currentUser.isSuperAdmin),
+        }
       );
 
       addToast(
-        published.status === 'Active'
+        published.status === PropertyStatus.ACTIVE
           ? `"${published.title}" is now live in the Wellness & Retreats Directory!`
           : `"${published.title}" submitted for review before live release in Wellness & Retreats.`,
         'success'
       );
       onSuccess(published);
     } catch (err: any) {
-      setError(err.message || 'An error occurred while publishing your sanctuary.');
+      const msg = err?.message || 'An error occurred while publishing your sanctuary.';
+      setError(msg);
+      addToast(msg, 'error');
     } finally {
       setIsSubmitting(false);
     }

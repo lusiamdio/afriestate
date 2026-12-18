@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { ShieldCheckIcon } from '@heroicons/react/24/outline';
 import { publishAccommodationService } from '../lib/data';
-import type { Property, User } from '../types';
+import { PropertyStatus, type Property, type User } from '../types';
 import { useToast } from '../contexts/ToastContext';
+import { useAdminState } from '../contexts/AdminStateContext';
 import {
   assertCanPublish,
   checkSubmissionThrottle,
@@ -24,6 +25,7 @@ const STAY_IMAGES = [
 
 const AccommodationListingForm: React.FC<Props> = ({ currentUser, onSuccess, onBack }) => {
   const { addToast } = useToast();
+  const { settings } = useAdminState();
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [selectedImage, setSelectedImage] = useState(STAY_IMAGES[0].url);
@@ -68,18 +70,24 @@ const AccommodationListingForm: React.FC<Props> = ({ currentUser, onSuccess, onB
           description: sanitizeText(String(form.get('description')), 1500),
           image_url: sanitizeSafeUrl(String(form.get('imageUrl') || ''), selectedImage),
         },
-        currentUser
+        currentUser,
+        {
+          autoModerateListings: settings.securityPolicies.autoModerateListings,
+          isSuperAdmin: Boolean(currentUser.isSuperAdmin),
+        }
       );
 
       addToast(
-        published.status === 'Active'
+        published.status === PropertyStatus.ACTIVE
           ? `"${published.title}" published live to Stays & Accommodation!`
           : `"${published.title}" submitted for review before live release in Stays & Accommodation.`,
         'success'
       );
       onSuccess(published);
     } catch (err: any) {
-      setError(err.message || 'Could not publish stay.');
+      const msg = err?.message || 'Could not publish stay.';
+      setError(msg);
+      addToast(msg, 'error');
     } finally {
       setIsSubmitting(false);
     }

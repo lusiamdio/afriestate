@@ -1585,8 +1585,9 @@ const App: React.FC = () => {
     try {
       savedRecord = await upsertPublishedProperty(preparedProperty);
     } catch (err: any) {
-      addToast(err?.message || 'Unable to save listing right now.', 'error');
-      return;
+      const msg = err?.message || 'Unable to save listing right now.';
+      addToast(msg, 'error');
+      throw err;
     }
 
     const newProperties = existing
@@ -2268,12 +2269,9 @@ const App: React.FC = () => {
               onSignInClick={() => openAuthPage('login')}
               onPublishHotel={(stayProfile, propertyRecord) => {
                 setPublishedStayProfiles(prev => [stayProfile, ...prev.filter(s => s.id !== stayProfile.id)]);
-                const normalizedProp = settings.securityPolicies.autoModerateListings
-                  ? { ...propertyRecord, status: PropertyStatus.PENDING }
-                  : propertyRecord;
-                setAllProperties(prev => [normalizedProp, ...prev.filter(p => p.id !== normalizedProp.id)]);
-                if (normalizedProp.status === PropertyStatus.ACTIVE) {
-                  dispatchInvestmentAlerts(normalizedProp);
+                setAllProperties(prev => [propertyRecord, ...prev.filter(p => p.id !== propertyRecord.id)]);
+                if (propertyRecord.status === PropertyStatus.ACTIVE) {
+                  dispatchInvestmentAlerts(propertyRecord);
                 }
               }}
               onViewLiveStays={() => scrollToSection('book-a-stay')}
@@ -2773,8 +2771,8 @@ const App: React.FC = () => {
             messages={messages}
             currentUser={currentUser}
             onUpdateProperty={async (updated) => {
-              await upsertPublishedProperty(updated, { preserveModerationFlags: true });
-              setAllProperties(prev => prev.map(p => p.id === updated.id ? updated : p));
+              const saved = await upsertPublishedProperty(updated, { preserveModerationFlags: true });
+              setAllProperties(prev => prev.map(p => p.id === saved.id ? saved : p));
             }}
             onDeleteProperty={handleDeleteProperty}
             onNavigatePublicPage={(target) => {
