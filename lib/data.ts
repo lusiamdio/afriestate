@@ -339,20 +339,87 @@ export const getProperties = async (_excludeMock = true): Promise<Property[]> =>
     }
 };
 
-export const upsertPublishedProperty = async (property: Property): Promise<Property> => {
+export const upsertPublishedProperty = async (
+    property: Property,
+    options?: { preserveModerationFlags?: boolean }
+): Promise<Property> => {
     const existingLocal = readLocalJson<Property[]>(PUBLISHED_PROPERTIES_KEY, []);
+
+    if (options?.preserveModerationFlags) {
+        const preserved: Property = { ...property };
+        const nextLocal = [preserved, ...existingLocal.filter((p) => String(p.id) !== String(preserved.id))];
+        writeLocalJson(PUBLISHED_PROPERTIES_KEY, nextLocal);
+        return preserved;
+    }
+
     const sanitized: Property = {
         ...property,
         featured: false,
         verified: false,
-        status: property.status === PropertyStatus.DRAFT ? PropertyStatus.DRAFT : PropertyStatus.PENDING,
+        status:
+            property.status === PropertyStatus.DRAFT
+                ? PropertyStatus.DRAFT
+                : property.status === PropertyStatus.ACTIVE
+                ? PropertyStatus.ACTIVE
+                : PropertyStatus.PENDING,
         verificationDetails: property.verificationDetails
             ? {
                   ...property.verificationDetails,
-                  registryStatus: 'Pending Platform Moderation',
+                  registryStatus:
+                      property.status === PropertyStatus.ACTIVE
+                          ? 'Active Listing'
+                          : 'Pending Platform Moderation',
               }
             : undefined,
     };
+
+    if (isSupabaseConfigured) {
+        const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+        if (!sessionData?.session?.access_token) {
+            throw new Error('Please sign in to publish listings to the live AfriEstate marketplace.');
+        }
+
+        try {
+            const apiRes = await fetchJsonStrict<{
+                ok: boolean;
+                persistedToDatabase?: boolean;
+                status?: string;
+            }>('/api/listings/publish', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                timeoutMs: 15_000,
+                body: JSON.stringify({ property: sanitized }),
+            });
+
+            if (apiRes?.ok) {
+                const resolvedStatus =
+                    apiRes.status === PropertyStatus.ACTIVE
+                        ? PropertyStatus.ACTIVE
+                        : apiRes.status === PropertyStatus.DRAFT
+                        ? PropertyStatus.DRAFT
+                        : PropertyStatus.PENDING;
+                const finalRecord: Property = { ...sanitized, status: resolvedStatus };
+                const nextLocal = [finalRecord, ...existingLocal.filter((p) => String(p.id) !== String(finalRecord.id))];
+                writeLocalJson(PUBLISHED_PROPERTIES_KEY, nextLocal);
+                return finalRecord;
+            }
+        } catch (apiErr: any) {
+            const msg = String(apiErr?.message || '');
+            // Re-throw explicit auth, validation, or governance blocks directly to the UI
+            if (
+                msg.includes('HTTP 400') ||
+                msg.includes('HTTP 401') ||
+                msg.includes('HTTP 403') ||
+                msg.includes('KYC') ||
+                msg.includes('paused') ||
+                msg.includes('permission')
+            ) {
+                throw apiErr;
+            }
+            // Fall through to direct Supabase write on transient 502/503
+        }
+    }
+
     const nextLocal = [sanitized, ...existingLocal.filter((p) => String(p.id) !== String(sanitized.id))];
     writeLocalJson(PUBLISHED_PROPERTIES_KEY, nextLocal);
     await saveProperties([sanitized]);
@@ -810,8 +877,12 @@ export const saveProperties = async (properties: Property[]): Promise<void> => {
 
         const { error } = await supabase.from('properties').upsert(dbProperties);
         if (error) throw error;
-    } catch (error) {
+    } catch (error: any) {
+        const msg = String(error?.message || '');
         handleError(error, 'upserting properties');
+        if (msg.includes('row-level security') || msg.includes('Authentication required')) {
+            throw error;
+        }
     }
 };
 
@@ -1798,6 +1869,27 @@ export const saveHotelRegistration = async (payload: HotelRegistrationPayload): 
     const existing = readLocalJson<HotelRegistrationPayload[]>(HOTEL_REGISTRATIONS_KEY, []);
     writeLocalJson(HOTEL_REGISTRATIONS_KEY, [payload, ...existing.filter((h) => h.id !== payload.id)]);
 
+    if (isSupabaseConfigured) {
+        const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+        if (!sessionData?.session?.access_token) {
+            throw new Error('Please sign in to submit and persist your hotel registration on AfriEstate.');
+        }
+        try {
+            const apiRes = await fetchJsonStrict<{ ok: boolean }>('/api/hotels/publish', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                timeoutMs: 15_000,
+                body: JSON.stringify({ hotel: payload }),
+            });
+            if (apiRes?.ok) return;
+        } catch (apiErr: any) {
+            const msg = String(apiErr?.message || '');
+            if (msg.includes('HTTP 400') || msg.includes('HTTP 401') || msg.includes('HTTP 403')) {
+                throw apiErr;
+            }
+        }
+    }
+
     try {
         const { data: authData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
         await supabase.from('hotel_registrations').upsert({
@@ -1845,7 +1937,7 @@ export const saveHotelRegistration = async (payload: HotelRegistrationPayload): 
             );
         }
     } catch {
-        // Local persistence preserved
+        // Local persistence preserved in offline preview mode
     }
 };
 

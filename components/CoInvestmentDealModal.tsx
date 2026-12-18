@@ -31,9 +31,31 @@ const CoInvestmentDealModal: React.FC<CoInvestmentDealModalProps> = ({ isOpen, o
 
     const fundingPercentage = (deal.fundedAmount / deal.fundingGoal) * 100;
     
-    // Mock data for projections
+    // Projections
     const projectedROI = deal.property.marketROI || 12.5;
     const estimatedYield = (projectedROI / 2) + 1;
+
+    const handleDownloadDocument = (docLabel: string, filename: string) => {
+        const content = [
+            `AFRIESTATE SYNDICATION DATA ROOM — ${docLabel.toUpperCase()}`,
+            `Asset: ${deal.property.title}`,
+            `Location: ${deal.property.address.street}, ${deal.property.address.city}`,
+            `Funding Goal: ${formatCurrency(deal.fundingGoal)}`,
+            `Committed Capital: ${formatCurrency(deal.fundedAmount)} (${fundingPercentage.toFixed(1)}%)`,
+            `Projected ROI: ${projectedROI.toFixed(1)}% | Est. Annual Yield: ${estimatedYield.toFixed(1)}%`,
+            `Prepared: ${new Date().toISOString()}`,
+        ].join('\n');
+        const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        addToast(`Downloaded ${docLabel} summary.`, 'success');
+    };
 
     return (
         <div className="fixed inset-0 bg-black bg-opacity-70 flex items-center justify-center z-[120] p-4" onClick={onClose}>
@@ -108,9 +130,9 @@ const CoInvestmentDealModal: React.FC<CoInvestmentDealModalProps> = ({ isOpen, o
                                 {activeTab === 'documents' && (
                                     <div className="space-y-3 animate-fade-in">
                                         <h4 className="font-bold text-lg">Due Diligence Documents</h4>
-                                        <button className="doc-btn"><DocumentTextIcon className="w-5 h-5"/> Investment Prospectus.pdf</button>
-                                        <button className="doc-btn"><DocumentTextIcon className="w-5 h-5"/> Financial Statements Q3 2023.xlsx</button>
-                                        <button className="doc-btn"><DocumentTextIcon className="w-5 h-5"/> Legal Agreement.pdf</button>
+                                        <button type="button" onClick={() => handleDownloadDocument('Investment Prospectus', `${deal.property.id || 'deal'}-prospectus.txt`)} className="doc-btn"><DocumentTextIcon className="w-5 h-5"/> Investment Prospectus Summary</button>
+                                        <button type="button" onClick={() => handleDownloadDocument('Financial Statements', `${deal.property.id || 'deal'}-financials.txt`)} className="doc-btn"><DocumentTextIcon className="w-5 h-5"/> Financial Statements Brief</button>
+                                        <button type="button" onClick={() => handleDownloadDocument('Legal Agreement', `${deal.property.id || 'deal'}-legal-framework.txt`)} className="doc-btn"><DocumentTextIcon className="w-5 h-5"/> Legal Framework &amp; Escrow Terms</button>
                                     </div>
                                 )}
                             </div>

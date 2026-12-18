@@ -241,11 +241,11 @@ const Footer: React.FC<FooterProps> = ({
                 <FacebookIcon className="w-4 h-4" />
               </a>
               <a
-                href="https://twitter.com"
+                href="https://x.com/afriestate"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 hover:text-white transition-colors"
-                aria-label="Twitter"
+                aria-label="X (formerly Twitter)"
               >
                 <TwitterIcon className="w-4 h-4" />
               </a>

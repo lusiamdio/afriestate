@@ -88,7 +88,12 @@ const WellnessListingForm: React.FC<WellnessListingFormProps> = ({ currentUser, 
         currentUser
       );
 
-      addToast(`"${published.title}" is now live in the Wellness & Retreats Directory!`, 'success');
+      addToast(
+        published.status === 'Active'
+          ? `"${published.title}" is now live in the Wellness & Retreats Directory!`
+          : `"${published.title}" submitted for review before live release in Wellness & Retreats.`,
+        'success'
+      );
       onSuccess(published);
     } catch (err: any) {
       setError(err.message || 'An error occurred while publishing your sanctuary.');

@@ -125,7 +125,9 @@ const RentACarListingForm: React.FC<RentACarListingFormProps> = ({
       );
 
       addToast(
-        `Vehicle "${published.title}" published live to Transport ${isForSale ? 'Car Sales' : 'Rentals'}!`,
+        published.status === 'Active'
+          ? `Vehicle "${published.title}" published live to Transport ${isForSale ? 'Car Sales' : 'Rentals'}!`
+          : `Vehicle "${published.title}" submitted for review before live release in Transport ${isForSale ? 'Car Sales' : 'Rentals'}.`,
         'success'
       );
       onSuccess(published);

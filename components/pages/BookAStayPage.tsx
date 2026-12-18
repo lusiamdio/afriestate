@@ -691,7 +691,7 @@ const BookAStayPage: React.FC<BookAStayPageProps> = ({
                   subtitle: 'Dedicated executive sedan transfers paired with your stay',
                   action: () =>
                     onNavigate
-                      ? onNavigate('transport-rentals')
+                      ? onNavigate('rent-a-car')
                       : document.getElementById('stay-catalog')?.scrollIntoView({ behavior: 'smooth' }),
                 },
               ].map((card) => (

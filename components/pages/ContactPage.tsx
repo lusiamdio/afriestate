@@ -49,13 +49,25 @@ const ContactInfoItem: React.FC<{ icon: React.ElementType, title: string, childr
 const ContactPage: React.FC = () => {
   const { t } = useTranslations();
   const [submittedNotice, setSubmittedNotice] = useState<string | null>(null);
+  const [requestType, setRequestType] = useState<string>('General Inquiry');
+  const formRef = React.useRef<HTMLFormElement>(null);
+  const nameInputRef = React.useRef<HTMLInputElement>(null);
+
+  const handleBookConsultation = () => {
+    setRequestType('Booking a Tour');
+    formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => {
+      nameInputRef.current?.focus();
+    }, 350);
+  };
   
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const fd = new FormData(e.currentTarget);
-    const sender = String(fd.get('name') || 'Guest').replace(/<[^>]*>/g, '').trim();
+    const sender = String(fd.get('name') || 'Guest').replace(/<[^>]*>/g, '').trim() || 'Guest';
     setSubmittedNotice(`Thank you, ${sender}. Your message has been encrypted and routed to our concierge desk.`);
     e.currentTarget.reset();
+    setRequestType('General Inquiry');
   };
 
   return (
@@ -87,42 +99,41 @@ const ContactPage: React.FC = () => {
         <section className="py-16">
             <div className="container mx-auto px-6">
                 <div className="max-w-6xl mx-auto grid lg:grid-cols-5 gap-12">
-                    {/* Left side: Form */}
-                    <div className="lg:col-span-3 glass-panel p-8 rounded-lg shadow-lg">
+                    <div id="contact-form" className="lg:col-span-3 glass-panel p-8 rounded-lg shadow-lg">
                         <h2 className="text-2xl font-bold text-brand-dark dark:text-white mb-6">Send Us a Message</h2>
-                        <form onSubmit={handleSubmit} className="space-y-5">
+                        <form ref={formRef} onSubmit={handleSubmit} className="space-y-5">
                             <div className="grid sm:grid-cols-2 gap-5">
                                 <div>
                                     <label htmlFor="name" className="block text-sm font-medium text-slate-700 dark:text-slate-200">Full Name</label>
-                                    <input type="text" id="name" required className="mt-1 w-full input" />
+                                    <input ref={nameInputRef} type="text" id="name" name="name" required className="mt-1 w-full input" />
                                 </div>
                                 <div>
                                     <label htmlFor="email" className="block text-sm font-medium text-slate-700 dark:text-slate-200">Email Address</label>
-                                    <input type="email" id="email" required className="mt-1 w-full input" />
+                                    <input type="email" id="email" name="email" required className="mt-1 w-full input" />
                                 </div>
                             </div>
                             <div>
                                 <label htmlFor="phone" className="block text-sm font-medium text-slate-700 dark:text-slate-200">Phone Number</label>
-                                <input type="tel" id="phone" className="mt-1 w-full input" />
+                                <input type="tel" id="phone" name="phone" className="mt-1 w-full input" />
                             </div>
                             <div className="grid sm:grid-cols-2 gap-5">
                                 <div>
                                     <label htmlFor="subject" className="block text-sm font-medium text-slate-700 dark:text-slate-200">Subject</label>
-                                    <input type="text" id="subject" required className="mt-1 w-full input" />
+                                    <input type="text" id="subject" name="subject" required className="mt-1 w-full input" />
                                 </div>
                                 <div>
                                      <label htmlFor="requestType" className="block text-sm font-medium text-slate-700 dark:text-slate-200">Type of Request</label>
-                                     <select id="requestType" className="mt-1 w-full input">
-                                        <option>General Inquiry</option>
-                                        <option>Booking a Tour</option>
-                                        <option>Partnership</option>
-                                        <option>Media Request</option>
+                                     <select id="requestType" name="requestType" value={requestType} onChange={(e) => setRequestType(e.target.value)} className="mt-1 w-full input">
+                                        <option value="General Inquiry">General Inquiry</option>
+                                        <option value="Booking a Tour">Booking a Tour</option>
+                                        <option value="Partnership">Partnership</option>
+                                        <option value="Media Request">Media Request</option>
                                      </select>
                                 </div>
                             </div>
                             <div>
                                 <label htmlFor="message" className="block text-sm font-medium text-slate-700 dark:text-slate-200">Message / Inquiry</label>
-                                <textarea id="message" required rows={5} className="mt-1 w-full input resize-none"></textarea>
+                                <textarea id="message" name="message" required rows={5} className="mt-1 w-full input resize-none"></textarea>
                             </div>
                             <div className="text-right">
                                 <button type="submit" className="bg-brand-primary text-white px-8 py-3 rounded-lg font-semibold hover:bg-opacity-90 transition-all duration-300">
@@ -162,10 +173,10 @@ const ContactPage: React.FC = () => {
                         <div>
                             <h2 className="text-2xl font-bold text-brand-dark dark:text-white mb-4">Connect With Us Online</h2>
                              <div className="flex space-x-4">
-                                <a href="#" target="_blank" rel="noopener noreferrer" className="text-slate-500 dark:text-slate-400 hover:text-brand-primary transition-colors"><FacebookIcon className="w-6 h-6" /></a>
-                                <a href="#" target="_blank" rel="noopener noreferrer" className="text-slate-500 dark:text-slate-400 hover:text-brand-primary transition-colors"><TwitterIcon className="w-6 h-6" /></a>
-                                <a href="#" target="_blank" rel="noopener noreferrer" className="text-slate-500 dark:text-slate-400 hover:text-brand-primary transition-colors"><InstagramIcon className="w-6 h-6" /></a>
-                                <a href="#" target="_blank" rel="noopener noreferrer" className="text-slate-500 dark:text-slate-400 hover:text-brand-primary transition-colors"><LinkedInIcon className="w-6 h-6" /></a>
+                                <a href="https://www.facebook.com/afriestate" target="_blank" rel="noopener noreferrer" aria-label="AfriEstate on Facebook" className="text-slate-500 dark:text-slate-400 hover:text-brand-primary transition-colors"><FacebookIcon className="w-6 h-6" /></a>
+                                <a href="https://x.com/afriestate" target="_blank" rel="noopener noreferrer" aria-label="AfriEstate on X" className="text-slate-500 dark:text-slate-400 hover:text-brand-primary transition-colors"><TwitterIcon className="w-6 h-6" /></a>
+                                <a href="https://www.instagram.com/afriestate" target="_blank" rel="noopener noreferrer" aria-label="AfriEstate on Instagram" className="text-slate-500 dark:text-slate-400 hover:text-brand-primary transition-colors"><InstagramIcon className="w-6 h-6" /></a>
+                                <a href="https://www.linkedin.com/company/afriestate" target="_blank" rel="noopener noreferrer" aria-label="AfriEstate on LinkedIn" className="text-slate-500 dark:text-slate-400 hover:text-brand-primary transition-colors"><LinkedInIcon className="w-6 h-6" /></a>
                             </div>
                         </div>
                     </div>
@@ -177,7 +188,7 @@ const ContactPage: React.FC = () => {
             <div className="container mx-auto px-6 py-16">
                  <h2 className="text-3xl font-bold text-center text-brand-dark dark:text-white mb-8">Map & Location</h2>
                  <div className="aspect-video rounded-lg overflow-hidden shadow-lg border border-slate-200 dark:border-slate-700">
-                    <iframe className="w-full h-full" loading="lazy" allowFullScreen src="https://maps.google.com/maps?q=-26.2041,28.0473&hl=es;z=14&output=embed"></iframe>
+                    <iframe title="AfriEstate Office Location Map" className="w-full h-full" loading="lazy" allowFullScreen src="https://maps.google.com/maps?q=-26.2041,28.0473&hl=en&z=14&output=embed"></iframe>
                  </div>
             </div>
         </section>
@@ -203,7 +214,7 @@ const ContactPage: React.FC = () => {
             <div className="container mx-auto px-6">
                  <h2 className="text-3xl font-bold text-white">We look forward to hearing from you.</h2>
                  <p className="mt-3 text-slate-300 max-w-xl mx-auto">Let’s create something impactful together.</p>
-                 <button className="mt-6 bg-brand-primary text-white font-semibold px-8 py-3 rounded-lg hover:bg-opacity-90 transition-all transform hover:scale-105 shadow-lg">
+                 <button type="button" onClick={handleBookConsultation} className="mt-6 bg-brand-primary text-white font-semibold px-8 py-3 rounded-lg hover:bg-opacity-90 transition-all transform hover:scale-105 shadow-lg">
                     Book a Consultation
                 </button>
             </div>

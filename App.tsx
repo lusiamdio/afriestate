@@ -1581,7 +1581,14 @@ const App: React.FC = () => {
       ? { ...property, status: PropertyStatus.PENDING }
       : property;
 
-    const savedRecord = await upsertPublishedProperty(preparedProperty);
+    let savedRecord: Property;
+    try {
+      savedRecord = await upsertPublishedProperty(preparedProperty);
+    } catch (err: any) {
+      addToast(err?.message || 'Unable to save listing right now.', 'error');
+      return;
+    }
+
     const newProperties = existing
       ? allProperties.map(p => p.id === savedRecord.id ? savedRecord : p)
       : [savedRecord, ...allProperties];
@@ -1589,11 +1596,12 @@ const App: React.FC = () => {
     setAllProperties(newProperties);
     setInvestmentProperties(newProperties.filter(p => p.listingType === ListingType.FOR_INVESTMENT));
     setIsPropertyFormOpen(false);
-    if (!shouldQueueModeration && savedRecord.status === PropertyStatus.ACTIVE) {
+    const isQueuedPending = savedRecord.status === PropertyStatus.PENDING;
+    if (!isQueuedPending && savedRecord.status === PropertyStatus.ACTIVE) {
       dispatchInvestmentAlerts(savedRecord);
     }
 
-    if (shouldQueueModeration) {
+    if (isQueuedPending) {
       addToast(`"${savedRecord.title}" queued in Super Admin moderation before public release.`, 'info');
       openDashboardPage('dashboard');
       return;
@@ -1987,7 +1995,31 @@ const App: React.FC = () => {
               />
             );
           }
-          return null;
+          if (isLoadingProperties) {
+            return <RouteLoadingFallback />;
+          }
+          return (
+            <div className="min-h-[65vh] bg-[#FAF8F5] dark:bg-slate-950 flex items-center justify-center px-6 py-20">
+              <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center space-y-4 shadow-sm">
+                <p className="text-xs font-semibold uppercase tracking-widest text-amber-600 dark:text-amber-300">
+                  Property Directory
+                </p>
+                <h1 className="text-2xl font-bold font-heading text-slate-900 dark:text-white">
+                  Listing Not Found
+                </h1>
+                <p className="text-sm text-slate-600 dark:text-slate-300">
+                  The requested property may have been sold, removed, or the link is no longer active.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('home', 'all-listings')}
+                  className="inline-flex items-center justify-center px-5 py-2.5 rounded-xl bg-brand-primary hover:bg-brand-dark text-white text-sm font-semibold transition-colors"
+                >
+                  Browse Verified Listings
+                </button>
+              </div>
+            </div>
+          );
       case 'compare':
           return (
             <ComparePropertiesPage
@@ -2007,9 +2039,17 @@ const App: React.FC = () => {
             />
           );
       case 'about':
-          return <AboutPage onExploreProperties={() => openAuthPage('login')} />;
+          return <AboutPage onExploreProperties={() => scrollToSection('home', 'all-listings')} />;
       case 'services':
-          return <ServicesPage onServiceClick={() => openAuthPage('login')} />;
+          return (
+            <ServicesPage
+              onServiceClick={(service) =>
+                service === 'Legal Services'
+                  ? scrollToSection('contact', 'contact')
+                  : handleOpenProviderServices(service)
+              }
+            />
+          );
       case 'contact':
           return <ContactPage />;
       case 'pricing':
@@ -2284,7 +2324,7 @@ const App: React.FC = () => {
                                 transportRentals: { image: '/images/2a47542b078d54560485a1e72a5373aa9c3a4a48-800x535.avif', actionLabel: 'Explore Vehicles', onClick: () => scrollToSection('rent-a-car') },
                                 wellnessRetreats: { image: '/images/getlstd-property-photo.jpg', actionLabel: 'Discover Retreats', onClick: () => scrollToSection('find-wellness') },
                                 longTermRentals: { image: '/images/2ec34ce4ca57aef13fc8b3239a99345e.jpg', actionLabel: 'Search Long-Term', onClick: () => scrollToSection('long-term-stays') },
-                                bookFlights: { image: '/images/book_flights_africa.jpg', actionLabel: 'Search Flights', onClick: () => scrollToSection('book-flights') },
+                                bookFlights: { image: '/images/book_flights_africa.jpg', actionLabel: 'Coming Soon', onClick: () => scrollToSection('book-flights') },
                               };
                               const lifestyleMedia = mediaByKey[category.titleKey] || { image: '/images/383842941.jpg', actionLabel: 'Explore', onClick: () => scrollToSection('home', 'all-listings') };
 
@@ -2733,7 +2773,7 @@ const App: React.FC = () => {
             messages={messages}
             currentUser={currentUser}
             onUpdateProperty={async (updated) => {
-              await upsertPublishedProperty(updated);
+              await upsertPublishedProperty(updated, { preserveModerationFlags: true });
               setAllProperties(prev => prev.map(p => p.id === updated.id ? updated : p));
             }}
             onDeleteProperty={handleDeleteProperty}

@@ -191,11 +191,11 @@ export const PAGE_ROUTE_CONFIG: Record<AppPage, PageRouteDefinition> = {
     path: '/book-flights',
     redirectSlug: 'book-flights',
     label: 'Book Flights',
-    title: 'Book African & International Flights | AfriEstate Travel',
+    title: 'Flights Booking — Coming Soon | AfriEstate Travel',
     description:
-      'Search live airline fares, compare cabin baggage rules, and book domestic, regional, and international flights across Africa with secure Visa payments.',
+      'AfriEstate Pan-African & International Flights booking is launching soon. Join the launch waitlist or book verified short stays, car hire, and retreats today.',
     keywords:
-      'book flights Africa, cheap flights Johannesburg Nairobi Lagos London, African airline tickets, flight search GDS',
+      'AfriEstate flights coming soon, African airline booking launch, travel Africa stays and transport',
     ogImage: '/images/book_flights_africa.jpg',
     indexable: true,
     changefreq: 'daily',

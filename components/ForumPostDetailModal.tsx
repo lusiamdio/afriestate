@@ -63,6 +63,7 @@ const ForumPostDetailModal: React.FC<ForumPostDetailModalProps> = ({ isOpen, onC
     const [newComment, setNewComment] = useState('');
     const [isShareOpen, setIsShareOpen] = useState(false);
     const shareRef = useRef<HTMLDivElement>(null);
+    const commentInputRef = useRef<HTMLInputElement>(null);
 
     useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
@@ -118,7 +119,14 @@ const ForumPostDetailModal: React.FC<ForumPostDetailModalProps> = ({ isOpen, onC
                             {isLiked ? <HeartIconSolid className="w-5 h-5 text-red-500" /> : <HeartIcon className="w-5 h-5" />}
                             <span className="font-semibold text-sm">{likeCount} Likes</span>
                         </button>
-                        <button className="flex items-center gap-2 text-slate-600 dark:text-slate-300 hover:text-brand-primary dark:hover:text-brand-secondary">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                commentInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                                commentInputRef.current?.focus();
+                            }}
+                            className="flex items-center gap-2 text-slate-600 dark:text-slate-300 hover:text-brand-primary dark:hover:text-brand-secondary"
+                        >
                             <ChatBubbleLeftRightIcon className="w-5 h-5" />
                             <span className="font-semibold text-sm">{comments.length} Comments</span>
                         </button>
@@ -149,6 +157,7 @@ const ForumPostDetailModal: React.FC<ForumPostDetailModalProps> = ({ isOpen, onC
                 <footer className="bg-slate-50 dark:bg-slate-800/50 p-4 rounded-b-xl border-t border-slate-200 dark:border-slate-700 flex-shrink-0">
                      <form onSubmit={handleAddComment} className="flex items-center gap-2">
                         <input 
+                            ref={commentInputRef}
                             type="text" 
                             value={newComment}
                             onChange={e => setNewComment(e.target.value)}

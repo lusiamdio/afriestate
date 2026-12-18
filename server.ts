@@ -105,6 +105,7 @@ const __dirname = path.dirname(__filename);
         if (hasSecretStripe && /^(?:VITE_)?STRIPE_/i.test(key)) continue;
         if (hasSecretFlightGds && /^(?:TRAVELOPRO_(?:HOTEL|CAR)_BASE_URL|FLIGHT_API|HOTEL_API|CAR_API)/i.test(key)) continue;
         if (hasSecretOag && /^OAG_/i.test(key)) continue;
+        if (/^SUPER_ADMIN_/i.test(key)) continue;
         process.env[key] = val;
       }
     }
@@ -8044,12 +8045,23 @@ function isDisallowedPrivateOrLocalIp(ip: string): boolean {
 }
 
 app.get('/api/health', (_req, res) => {
+  const stripeSecretKeys = getStripeSecretKeys();
+  const stripePublishableKeys = getStripePublishableKeys();
+  const activePubKey = stripePublishableKeys[0] || '';
+  const isLiveStripe =
+    activePubKey.startsWith('pk_live_') ||
+    stripeSecretKeys.some((k) => k.startsWith('sk_live_') || k.startsWith('rk_live_'));
+
   res.json({
     ok: true,
     service: 'afriestate-api',
     status: 'healthy',
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.round(process.uptime()),
+    supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_ANON_KEY),
+    supabaseServiceConfigured: Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY),
+    stripeConfigured: stripeSecretKeys.length > 0,
+    stripeMode: stripeSecretKeys.length === 0 ? 'unconfigured' : isLiveStripe ? 'live' : 'test',
   });
 });
 
@@ -8554,28 +8566,32 @@ app.patch('/api/bookings/platform/:reference/status', async (req, res) => {
   }
 });
 
+async function fetchPublicGovernanceRow(): Promise<any | null> {
+  if (!SUPABASE_URL || !(SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY)) {
+    return null;
+  }
+  const apiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+  const dbRes = await fetch(
+    `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/platform_governance?id=eq.global&select=settings,role_controls,country_configs,listing_overrides,updated_at&limit=1`,
+    {
+      method: 'GET',
+      headers: {
+        apikey: apiKey,
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+    }
+  );
+  if (!dbRes.ok) {
+    return null;
+  }
+  const rows: any = await dbRes.json().catch(() => []);
+  return Array.isArray(rows) ? rows[0] || null : null;
+}
+
 app.get('/api/governance/public', async (_req, res) => {
   try {
-    if (!SUPABASE_URL || !(SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY)) {
-      return res.json({ ok: true, governance: null });
-    }
-    const apiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
-    const dbRes = await fetch(
-      `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/platform_governance?id=eq.global&select=settings,role_controls,country_configs,listing_overrides,commission_rates,feature_flags,moderation_settings,updated_at&limit=1`,
-      {
-        method: 'GET',
-        headers: {
-          apikey: apiKey,
-          Authorization: `Bearer ${apiKey}`,
-          Accept: 'application/json',
-        },
-      }
-    );
-    if (!dbRes.ok) {
-      return res.json({ ok: true, governance: null });
-    }
-    const rows: any = await dbRes.json().catch(() => []);
-    const row = Array.isArray(rows) ? rows[0] : null;
+    const row = await fetchPublicGovernanceRow();
     return res.json({
       ok: true,
       governance: row
@@ -8584,15 +8600,323 @@ app.get('/api/governance/public', async (_req, res) => {
             roleControls: row.role_controls || null,
             countryConfigs: row.country_configs || null,
             listingOverrides: row.listing_overrides || null,
-            commissionRates: row.commission_rates || row.settings?.commissionRates || null,
-            featureFlags: row.feature_flags || row.settings?.featureFlags || null,
-            moderationSettings: row.moderation_settings || row.settings?.securityPolicies || null,
+            commissionRates: row.settings?.commissionRates || null,
+            featureFlags: row.settings?.featureFlags || null,
+            moderationSettings: row.settings?.securityPolicies || null,
             updatedAt: row.updated_at,
           }
         : null,
     });
   } catch {
     return res.json({ ok: true, governance: null });
+  }
+});
+
+app.post('/api/listings/publish', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    const accessToken = String((req as any).authToken || '');
+    const profile = (req as any).authProfile || (await fetchUserProfileRecord(String(authUser.id), accessToken));
+    const superAdmin = await isVerifiedSuperAdmin(authUser, accessToken);
+    const prop = req.body?.property || req.body || {};
+
+    const cleanId = sanitizeComplianceInput(prop.id, 120) || `prop_${Date.now().toString(36)}`;
+    const cleanTitle = sanitizeComplianceInput(prop.title, 120);
+    const cleanCity = sanitizeComplianceInput(prop?.address?.city, 80);
+    const cleanCountry = sanitizeComplianceInput(prop.country || 'South Africa', 80);
+    const numericPrice = Number(prop.price);
+
+    if (cleanTitle.length < 3 || !cleanCity || !Number.isFinite(numericPrice) || numericPrice <= 0) {
+      return res.status(400).json({
+        ok: false,
+        error: 'A valid listing title (3+ characters), city, and positive price are required.',
+      });
+    }
+
+    const govRow = await fetchPublicGovernanceRow().catch(() => null);
+    const countryConfigs: any[] = Array.isArray(govRow?.country_configs) ? govRow.country_configs : [];
+    const targetCountry = countryConfigs.find(
+      (c: any) => String(c?.name || '').toLowerCase() === cleanCountry.toLowerCase()
+    );
+    if (!superAdmin && targetCountry && targetCountry.enabled === false) {
+      return res.status(403).json({
+        ok: false,
+        error: `${targetCountry.name} market publishing is currently paused by Platform Administration.`,
+      });
+    }
+
+    const secPolicies = govRow?.settings?.securityPolicies || {};
+    const autoModerate = secPolicies.autoModerateListings !== undefined ? Boolean(secPolicies.autoModerateListings) : true;
+    const requireKyc = Boolean(secPolicies.requireKycToPublish);
+    if (!superAdmin && requireKyc && String(profile?.kyc_status || '') !== 'Approved' && !profile?.is_verified) {
+      return res.status(403).json({
+        ok: false,
+        error: 'KYC approval is required by platform governance before publishing listings.',
+      });
+    }
+
+    const writeToken = SUPABASE_SERVICE_ROLE_KEY || accessToken;
+    const writeApiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+
+    let existingRow: any = null;
+    if (SUPABASE_URL && writeToken && writeApiKey) {
+      const checkRes = await fetch(
+        `${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/properties?id=eq.${encodeURIComponent(cleanId)}&select=id,owner_id,status,verified,featured,verification_details&limit=1`,
+        {
+          headers: {
+            apikey: writeApiKey,
+            Authorization: `Bearer ${writeToken}`,
+            Accept: 'application/json',
+          },
+        }
+      ).catch(() => null);
+      if (checkRes?.ok) {
+        const rows: any = await checkRes.json().catch(() => []);
+        existingRow = Array.isArray(rows) ? rows[0] || null : null;
+      }
+    }
+
+    if (existingRow && !superAdmin && existingRow.owner_id && String(existingRow.owner_id) !== String(authUser.id)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'You do not have permission to modify another user’s listing.',
+      });
+    }
+
+    const requestedDraft = prop.status === 'Draft';
+    const nextStatus = requestedDraft
+      ? 'Draft'
+      : superAdmin && prop.status === 'Active'
+      ? 'Active'
+      : existingRow && existingRow.status === 'Active'
+      ? 'Active'
+      : autoModerate
+      ? 'Pending Approval'
+      : 'Active';
+
+    const ownerDisplayName =
+      sanitizeComplianceInput(authUser?.user_metadata?.full_name || authUser?.email, 80) || 'AfriEstate Partner';
+
+    const safeImages = Array.isArray(prop.images)
+      ? prop.images
+          .filter((u: unknown) => typeof u === 'string' && (u.startsWith('https://') || u.startsWith('/') || u.startsWith('data:image/')))
+          .slice(0, 15)
+      : [];
+
+    const dbPayload = {
+      id: cleanId,
+      owner_id: existingRow?.owner_id || String(authUser.id),
+      title: cleanTitle,
+      listing_type: sanitizeComplianceInput(prop.listingType || 'For Sale', 40) || 'For Sale',
+      property_type: sanitizeComplianceInput(prop.propertyType || 'House', 40) || 'House',
+      address: {
+        street: sanitizeComplianceInput(prop?.address?.street || '', 140),
+        city: cleanCity,
+        zip: sanitizeComplianceInput(prop?.address?.zip || '0001', 20) || '0001',
+      },
+      coordinates:
+        prop.coordinates && typeof prop.coordinates.lat === 'number' && typeof prop.coordinates.lng === 'number'
+          ? prop.coordinates
+          : { lat: -26.2041, lng: 28.0473 },
+      price: numericPrice,
+      details: prop.details || { beds: 0, baths: 0, area: 0 },
+      description: sanitizeComplianceInput(prop.description || '', 2000),
+      neighborhood_info: sanitizeComplianceInput(prop.neighborhoodInfo || '', 1000) || null,
+      amenities: Array.isArray(prop.amenities) ? prop.amenities.slice(0, 30) : [],
+      images: safeImages.length > 0 ? safeImages : ['/images/50_88d3447798594a3781403aa23f0baf00_t_w_1440_h_900.jpg'],
+      virtual_tour_url: typeof prop.virtualTourUrl === 'string' && prop.virtualTourUrl.startsWith('https://') ? prop.virtualTourUrl : null,
+      vr_tour_url: typeof prop.vrTourUrl === 'string' && prop.vrTourUrl.startsWith('https://') ? prop.vrTourUrl : null,
+      agent_name: String(authUser?.email || ownerDisplayName),
+      agent: {
+        name: ownerDisplayName,
+        phone: sanitizeComplianceInput(prop?.agent?.phone || '', 30),
+        verified: superAdmin ? Boolean(prop?.agent?.verified) : Boolean(profile?.is_verified),
+        rating: existingRow ? Number(prop?.agent?.rating || 0) : 0,
+        reviewCount: existingRow ? Number(prop?.agent?.reviewCount || 0) : 0,
+      },
+      featured: superAdmin ? Boolean(prop.featured) : Boolean(existingRow?.featured),
+      verified: superAdmin ? Boolean(prop.verified) : Boolean(existingRow?.verified),
+      smart_contract_ready: false,
+      status: nextStatus,
+      date_listed: Number(prop.dateListed) || Date.now(),
+      purchase_price: prop.purchasePrice ?? null,
+      price_history: Array.isArray(prop.priceHistory) ? prop.priceHistory : [],
+      occupancy_rate: prop.occupancyRate ?? null,
+      market_roi: prop.marketROI ?? null,
+      financials: Array.isArray(prop.financials) ? prop.financials : [],
+      guests: prop.guests ?? null,
+      vehicle_type: prop.vehicleType ?? null,
+      package_includes: Array.isArray(prop.packageIncludes) ? prop.packageIncludes : [],
+      per_night_price: Boolean(prop.perNightPrice),
+      country: cleanCountry,
+      region: sanitizeComplianceInput(prop.region || '', 80) || null,
+      has_solar: Boolean(prop.hasSolar),
+      has_generator: Boolean(prop.hasGenerator),
+      has_borehole: Boolean(prop.hasBorehole),
+      has_water_tank: Boolean(prop.hasWaterTank),
+      has_fibre: Boolean(prop.hasFibre),
+      security_features: Array.isArray(prop.securityFeatures) ? prop.securityFeatures : [],
+      proximity: Array.isArray(prop.proximity) ? prop.proximity : [],
+      lease_duration: sanitizeComplianceInput(prop.leaseDuration || '', 60) || null,
+      target_return: prop.targetReturn ?? null,
+      rental_yield: prop.rentalYield ?? null,
+      projected_roi: prop.projectedROI ?? null,
+      min_investment: prop.minInvestment ?? null,
+      investment_type: sanitizeComplianceInput(prop.investmentType || '', 60) || null,
+      risk_level: sanitizeComplianceInput(prop.riskLevel || '', 40) || null,
+      local_currency: sanitizeComplianceInput(prop.localCurrency || 'ZAR', 8) || 'ZAR',
+      foreign_buyer_eligible: prop.foreignBuyerEligible ?? null,
+    };
+
+    if (!SUPABASE_URL || !writeToken || !writeApiKey) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Database publishing endpoint is not configured on the server.',
+      });
+    }
+
+    const dbRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/properties?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: writeApiKey,
+        Authorization: `Bearer ${writeToken}`,
+        Prefer: 'resolution=merge-duplicates,return=representation',
+      },
+      body: JSON.stringify(dbPayload),
+    });
+
+    if (!dbRes.ok) {
+      const errText = await dbRes.text().catch(() => '');
+      return res.status(dbRes.status === 401 || dbRes.status === 403 ? 403 : 502).json({
+        ok: false,
+        persistedToDatabase: false,
+        error: sanitizeUpstreamErrorMessage(
+          errText,
+          'Unable to persist listing to the database. Ensure SUPABASE_SERVICE_ROLE_KEY or publishing permissions are configured.'
+        ),
+      });
+    }
+
+    return res.json({
+      ok: true,
+      persistedToDatabase: true,
+      status: nextStatus,
+      moderationQueued: nextStatus === 'Pending Approval',
+      propertyId: cleanId,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Unable to publish listing right now.',
+    });
+  }
+});
+
+app.post('/api/hotels/publish', requireAuthenticatedUser, requireActiveAccount, async (req, res) => {
+  try {
+    const authUser = (req as any).authUser;
+    const accessToken = String((req as any).authToken || '');
+    const hotel = req.body?.hotel || req.body || {};
+    const cleanId = sanitizeComplianceInput(hotel.id, 120);
+    const cleanName = sanitizeComplianceInput(hotel.hotelName, 120);
+    if (!cleanId || !cleanName) {
+      return res.status(400).json({ ok: false, error: 'Hotel ID and hotelName are required.' });
+    }
+
+    const writeToken = SUPABASE_SERVICE_ROLE_KEY || accessToken;
+    const writeApiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+    if (!SUPABASE_URL || !writeToken || !writeApiKey) {
+      return res.status(503).json({ ok: false, error: 'Database persistence is not configured on the server.' });
+    }
+
+    const govRow = await fetchPublicGovernanceRow().catch(() => null);
+    const autoModerate = govRow?.settings?.securityPolicies?.autoModerateListings !== undefined
+      ? Boolean(govRow.settings.securityPolicies.autoModerateListings)
+      : true;
+    const superAdmin = await isVerifiedSuperAdmin(authUser, accessToken);
+    const hotelStatus = superAdmin || !autoModerate ? 'active' : 'pending_review';
+
+    const hotelRes = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/hotel_registrations?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: writeApiKey,
+        Authorization: `Bearer ${writeToken}`,
+        Prefer: 'resolution=merge-duplicates,return=minimal',
+      },
+      body: JSON.stringify({
+        id: cleanId,
+        owner_id: String(authUser.id),
+        hotel_name: cleanName,
+        hotel_type: sanitizeComplianceInput(hotel.hotelType || 'Hotel', 40),
+        star_rating: Number(hotel.starRating) || 4,
+        company_name: sanitizeComplianceInput(hotel.companyName || '', 120),
+        trading_name: sanitizeComplianceInput(hotel.tradingName || cleanName, 120),
+        business_email: sanitizeComplianceInput(hotel.businessEmail || authUser.email || '', 120),
+        phone: sanitizeComplianceInput(hotel.phone || '', 40),
+        country: sanitizeComplianceInput(hotel.country || 'South Africa', 80),
+        province: sanitizeComplianceInput(hotel.province || '', 80),
+        city: sanitizeComplianceInput(hotel.city || '', 80),
+        district: sanitizeComplianceInput(hotel.district || '', 80),
+        street: sanitizeComplianceInput(hotel.street || '', 140),
+        postal: sanitizeComplianceInput(hotel.postal || '', 20),
+        base_currency: sanitizeComplianceInput(hotel.baseCurrency || 'ZAR', 10),
+        check_in_time: sanitizeComplianceInput(hotel.checkInTime || '14:00', 10),
+        check_out_time: sanitizeComplianceInput(hotel.checkOutTime || '11:00', 10),
+        cancellation_policy: sanitizeComplianceInput(hotel.cancellationPolicy || '', 120),
+        gallery_images: Array.isArray(hotel.galleryImages) ? hotel.galleryImages.slice(0, 15) : [],
+        amenities: Array.isArray(hotel.amenities) ? hotel.amenities.slice(0, 40) : [],
+        integrity_signature: sanitizeComplianceInput(hotel.integritySignature || '', 120),
+        status: hotelStatus,
+      }),
+    });
+
+    if (!hotelRes.ok) {
+      const errText = await hotelRes.text().catch(() => '');
+      return res.status(hotelRes.status === 401 || hotelRes.status === 403 ? 403 : 502).json({
+        ok: false,
+        error: sanitizeUpstreamErrorMessage(errText, 'Failed to persist hotel registration record.'),
+      });
+    }
+
+    const rooms: any[] = Array.isArray(hotel.rooms) ? hotel.rooms : [];
+    if (rooms.length > 0) {
+      await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/hotel_rooms?on_conflict=id`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: writeApiKey,
+          Authorization: `Bearer ${writeToken}`,
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify(
+          rooms.slice(0, 25).map((r) => ({
+            id: `${cleanId}_${sanitizeComplianceInput(r.id, 40) || 'room'}`,
+            hotel_id: cleanId,
+            name: sanitizeComplianceInput(r.name || 'Suite', 80),
+            category: sanitizeComplianceInput(r.category || 'Standard', 40),
+            bed_config: sanitizeComplianceInput(r.bedConfig || 'King Bed', 40),
+            max_adults: Number(r.maxAdults) || 2,
+            max_children: Number(r.maxChildren) || 0,
+            size_sqm: Number(r.sizeSqm) || 32,
+            view_type: sanitizeComplianceInput(r.viewType || 'City', 40),
+            available_count: Number(r.availableCount) || 1,
+            base_rate: Number(r.baseRate) || 1500,
+            amenities: Array.isArray(r.amenities) ? r.amenities.slice(0, 25) : [],
+          }))
+        ),
+      }).catch(() => undefined);
+    }
+
+    return res.json({
+      ok: true,
+      persistedToDatabase: true,
+      status: hotelStatus,
+      moderationQueued: hotelStatus === 'pending_review',
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Unable to save hotel registration.' });
   }
 });
 
@@ -9400,7 +9724,101 @@ if (!isProduction) {
   });
 }
 
+async function bootstrapConfiguredSuperAdmin(): Promise<void> {
+  const adminEmail = (process.env.SUPER_ADMIN_EMAIL || '').trim().toLowerCase();
+  const adminPassword = process.env.SUPER_ADMIN_PASSWORD || '';
+  if (!adminEmail || !adminPassword || !SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    return;
+  }
+
+  const baseUrl = SUPABASE_URL.replace(/\/+$/, '');
+  const adminHeaders = {
+    'Content-Type': 'application/json',
+    apikey: SUPABASE_SERVICE_ROLE_KEY,
+    Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+  };
+
+  try {
+    let userId = '';
+    for (let page = 1; page <= 10 && !userId; page += 1) {
+      const listRes = await fetch(
+        `${baseUrl}/auth/v1/admin/users?page=${page}&per_page=100`,
+        { method: 'GET', headers: adminHeaders }
+      );
+      if (!listRes.ok) break;
+      const listJson: any = await listRes.json().catch(() => ({}));
+      const users: any[] = Array.isArray(listJson?.users) ? listJson.users : [];
+      const existing = users.find((u) => String(u?.email || '').toLowerCase() === adminEmail);
+      if (existing?.id) {
+        userId = String(existing.id);
+        await fetch(`${baseUrl}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+          method: 'PUT',
+          headers: adminHeaders,
+          body: JSON.stringify({
+            password: adminPassword,
+            email_confirm: true,
+            app_metadata: { ...(existing.app_metadata || {}), role: 'super_admin' },
+          }),
+        });
+        break;
+      }
+      if (users.length < 100) break;
+    }
+
+    if (!userId) {
+      const createRes = await fetch(`${baseUrl}/auth/v1/admin/users`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          email: adminEmail,
+          password: adminPassword,
+          email_confirm: true,
+          user_metadata: { full_name: 'AfriEstate Super Admin' },
+          app_metadata: { role: 'super_admin' },
+        }),
+      });
+      if (createRes.ok) {
+        const created: any = await createRes.json().catch(() => ({}));
+        userId = String(created?.id || created?.user?.id || '');
+      }
+    }
+
+    if (userId) {
+      const usernameBase = adminEmail.split('@')[0] || 'super_admin';
+      const upsertProfile = async (usernameVal: string) =>
+        fetch(`${baseUrl}/rest/v1/profiles?on_conflict=id`, {
+          method: 'POST',
+          headers: {
+            ...adminHeaders,
+            Prefer: 'resolution=merge-duplicates,return=minimal',
+          },
+          body: JSON.stringify({
+            id: userId,
+            username: usernameVal,
+            email: adminEmail,
+            full_name: 'AfriEstate Super Admin',
+            role: 'super_admin',
+            is_verified: true,
+            can_publish: true,
+            status: 'Active',
+            kyc_status: 'Approved',
+            updated_at: new Date().toISOString(),
+          }),
+        });
+
+      const profRes = await upsertProfile(usernameBase);
+      if (!profRes.ok) {
+        await upsertProfile(`${usernameBase}_${userId.slice(0, 6)}`);
+      }
+      console.log('[AfriEstate] Configured Super Admin profile synchronized.');
+    }
+  } catch (err: any) {
+    console.warn('[AfriEstate] Super Admin bootstrap skipped:', sanitizeUpstreamErrorMessage(err?.message));
+  }
+}
+
 const PORT = Number(process.env.PORT) || 3000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[AfriEstate] Server running at http://0.0.0.0:${PORT}`);
+  void bootstrapConfiguredSuperAdmin();
 });

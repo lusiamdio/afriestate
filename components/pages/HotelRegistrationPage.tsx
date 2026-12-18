@@ -1065,52 +1065,64 @@ const HotelRegistrationPage: React.FC<HotelRegistrationPageProps> = ({
       },
     };
 
-    await saveHotelRegistration({
-      id: hotelId,
-      hotelName: cleanName,
-      hotelType: sanitizeText(hotelType, 40),
-      starRating: parsedStars,
-      companyName: sanitizeText(companyName, 120),
-      tradingName: sanitizeText(tradingName || cleanName, 120),
-      businessEmail: sanitizeText(businessEmail, 120),
-      phone: sanitizeText(`${phoneCode} ${phoneNumber}`, 40),
-      country: cleanCountry,
-      province: sanitizeText(hotelProvince, 80),
-      city: cleanCity,
-      district: sanitizeText(hotelDistrict, 80),
-      street: sanitizeText(hotelStreet, 140),
-      postal: sanitizeText(hotelPostal, 20),
-      baseCurrency: baseCurrency || 'ZAR',
-      checkInTime,
-      checkOutTime,
-      cancellationPolicy,
-      galleryImages: [primaryImage, ...heroUrls.slice(1)],
-      amenities: selectedAmenities,
-      rooms: roomTypes.map((r) => ({
-        id: r.id,
-        name: r.name,
-        category: r.category,
-        bedConfig: r.bedConfig,
-        maxAdults: r.maxAdults,
-        maxChildren: r.maxChildren,
-        sizeSqm: r.sizeSqm,
-        viewType: r.viewType,
-        availableCount: r.availableCount,
-        baseRate: r.baseRate,
-        amenities: r.amenities,
-      })),
-      integritySignature: sig,
-      status: 'active',
-    });
+    try {
+      await saveHotelRegistration({
+        id: hotelId,
+        hotelName: cleanName,
+        hotelType: sanitizeText(hotelType, 40),
+        starRating: parsedStars,
+        companyName: sanitizeText(companyName, 120),
+        tradingName: sanitizeText(tradingName || cleanName, 120),
+        businessEmail: sanitizeText(businessEmail, 120),
+        phone: sanitizeText(`${phoneCode} ${phoneNumber}`, 40),
+        country: cleanCountry,
+        province: sanitizeText(hotelProvince, 80),
+        city: cleanCity,
+        district: sanitizeText(hotelDistrict, 80),
+        street: sanitizeText(hotelStreet, 140),
+        postal: sanitizeText(hotelPostal, 20),
+        baseCurrency: baseCurrency || 'ZAR',
+        checkInTime,
+        checkOutTime,
+        cancellationPolicy,
+        galleryImages: [primaryImage, ...heroUrls.slice(1)],
+        amenities: selectedAmenities,
+        rooms: roomTypes.map((r) => ({
+          id: r.id,
+          name: r.name,
+          category: r.category,
+          bedConfig: r.bedConfig,
+          maxAdults: r.maxAdults,
+          maxChildren: r.maxChildren,
+          sizeSqm: r.sizeSqm,
+          viewType: r.viewType,
+          availableCount: r.availableCount,
+          baseRate: r.baseRate,
+          amenities: r.amenities,
+        })),
+        integritySignature: sig,
+        status: 'pending_review',
+      });
 
-    const published = await publishHotelListing(stayProfile, propertyRecord);
-    onPublishHotel?.(stayProfile, published);
+      const published = await publishHotelListing(stayProfile, propertyRecord);
+      onPublishHotel?.(stayProfile, published);
 
-    setStageErrors([]);
-    localStorage.removeItem(DRAFT_STORAGE_KEY);
-    setMode('submitted');
-    addToast(`${cleanName} is now live across AfriEstate Stays & Accommodation!`, 'success');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+      setStageErrors([]);
+      localStorage.removeItem(DRAFT_STORAGE_KEY);
+      setMode('submitted');
+      addToast(
+        published.status === PropertyStatus.ACTIVE
+          ? `${cleanName} is now live across AfriEstate Stays & Accommodation!`
+          : `${cleanName} has been submitted for moderation review before public release.`,
+        'success'
+      );
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err: any) {
+      const msg = err?.message || 'Unable to complete hotel registration. Please ensure you are signed in and try again.';
+      setStageErrors([msg]);
+      addToast(msg, 'error');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
   };
 
   const maskedEmail = useMemo(() => {

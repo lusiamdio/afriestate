@@ -71,7 +71,12 @@ const AccommodationListingForm: React.FC<Props> = ({ currentUser, onSuccess, onB
         currentUser
       );
 
-      addToast(`"${published.title}" published live to Stays & Accommodation!`, 'success');
+      addToast(
+        published.status === 'Active'
+          ? `"${published.title}" published live to Stays & Accommodation!`
+          : `"${published.title}" submitted for review before live release in Stays & Accommodation.`,
+        'success'
+      );
       onSuccess(published);
     } catch (err: any) {
       setError(err.message || 'Could not publish stay.');

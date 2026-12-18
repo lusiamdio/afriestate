@@ -284,9 +284,11 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                 : ['/images/50_88d3447798594a3781403aa23f0baf00_t_w_1440_h_900.jpg'];
 
         const isDraft = isDraftPrecheck;
+        const shouldAutoApprove =
+          Boolean(currentUser.isSuperAdmin) || !settings.securityPolicies.autoModerateListings;
         const resolvedStatus = isDraft
           ? PropertyStatus.DRAFT
-          : currentUser.isSuperAdmin && property.status === PropertyStatus.ACTIVE
+          : shouldAutoApprove
           ? PropertyStatus.ACTIVE
           : PropertyStatus.PENDING;
 
@@ -323,6 +325,8 @@ const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
         addToast(
           isDraft
             ? `"${cleanTitle}" saved as a private draft.`
+            : resolvedStatus === PropertyStatus.ACTIVE
+            ? `"${cleanTitle}" published live on AfriEstate.`
             : `"${cleanTitle}" submitted for moderation review before live release.`,
           'success'
         );

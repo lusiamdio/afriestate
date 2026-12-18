@@ -1115,7 +1115,7 @@ BEGIN
       (v_safe_role = 'super_admin'),
       'Not Started'::public.kyc_status_enum,
       'Active'::public.account_status_enum,
-      (v_safe_role = 'super_admin'),
+      true,
       timezone('utc', now())
     );
   END IF;
