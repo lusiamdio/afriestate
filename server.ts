@@ -117,16 +117,25 @@ const __dirname = path.dirname(__filename);
   }
 })();
 
+const isServerlessRuntime = Boolean(
+  process.env.AFRIESTATE_SERVERLESS ||
+    process.env.VERCEL ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.NETLIFY
+);
+
 const app = express();
 app.disable('x-powered-by');
 const server = http.createServer(app);
 
-// Configure proxy trust accurately: trust explicit TRUST_PROXY_HOPS or single-hop Cloud Run ingress (169.254.x / 10.x), never direct loopback spoofing
+// Configure proxy trust accurately: trust explicit TRUST_PROXY_HOPS, single-hop Vercel edge, or Cloud Run ingress (169.254.x / 10.x), never direct loopback spoofing
 const configuredTrustHops = process.env.TRUST_PROXY_HOPS
   ? Number(process.env.TRUST_PROXY_HOPS)
   : 0;
 if (Number.isFinite(configuredTrustHops) && configuredTrustHops > 0) {
   app.set('trust proxy', configuredTrustHops);
+} else if (process.env.VERCEL) {
+  app.set('trust proxy', 1);
 } else if (process.env.K_SERVICE) {
   app.set('trust proxy', (addr: string, hopIndex: number) => {
     if (hopIndex > 0) return false;
@@ -9417,14 +9426,16 @@ const MAX_LIVE_WS_PER_USER = 2;
 const LIVE_WS_MAX_SESSION_MS = 10 * 60 * 1000;
 let activeLiveWsCount = 0;
 const activeLiveWsByUser = new Map<string, number>();
-const wss = new WebSocketServer({
-  server,
-  path: '/api/live',
-  maxPayload: 2 * 1024 * 1024,
-  handleProtocols: (protocols) => (protocols.has('afriestate-live') ? 'afriestate-live' : false),
-});
+const wss = isServerlessRuntime
+  ? null
+  : new WebSocketServer({
+      server,
+      path: '/api/live',
+      maxPayload: 2 * 1024 * 1024,
+      handleProtocols: (protocols) => (protocols.has('afriestate-live') ? 'afriestate-live' : false),
+    });
 
-wss.on('connection', async (clientWs: WebSocket, req: express.Request) => {
+if (wss) wss.on('connection', async (clientWs: WebSocket, req: express.Request) => {
   const authHeader = typeof req.headers?.authorization === 'string' ? req.headers.authorization.trim() : '';
   let rawToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
   if (!rawToken) {
@@ -9754,10 +9765,14 @@ app.get(['/stays', '/hotels', '/flights', '/cars', '/wellness', '/rentals', '/si
   return res.redirect(301, targetPath);
 });
 
-// Vite middleware in dev or static files in production
+// Vite middleware in dev, static files in standalone production, or API-only in serverless runtimes
 const isProduction = process.env.NODE_ENV === 'production';
 
-if (!isProduction) {
+if (isServerlessRuntime) {
+  app.use('/api', (_req, res) => {
+    return res.status(404).json({ error: 'API route not found.' });
+  });
+} else if (!isProduction) {
   const { createServer: createViteServer } = await import('vite');
   const vite = await createViteServer({
     server: { middlewareMode: true },
@@ -9898,8 +9913,13 @@ async function bootstrapConfiguredSuperAdmin(): Promise<void> {
   }
 }
 
-const PORT = Number(process.env.PORT) || 3000;
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[AfriEstate] Server running at http://0.0.0.0:${PORT}`);
-  void bootstrapConfiguredSuperAdmin();
-});
+if (!isServerlessRuntime) {
+  const PORT = Number(process.env.PORT) || 3000;
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`[AfriEstate] Server running at http://0.0.0.0:${PORT}`);
+    void bootstrapConfiguredSuperAdmin();
+  });
+}
+
+export { app };
+export default app;
