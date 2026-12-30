@@ -161,7 +161,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   kyc_status public.kyc_status_enum NOT NULL DEFAULT 'Not Started',
   status public.account_status_enum NOT NULL DEFAULT 'Active',
   is_wallet_frozen boolean NOT NULL DEFAULT false,
-  can_publish boolean NOT NULL DEFAULT false,
+  can_publish boolean NOT NULL DEFAULT true,
   admin_note text,
   last_sign_in_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT timezone('utc', now()),
@@ -179,7 +179,8 @@ ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS is_verified boolean NOT NUL
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS kyc_status public.kyc_status_enum NOT NULL DEFAULT 'Not Started';
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS status public.account_status_enum NOT NULL DEFAULT 'Active';
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS is_wallet_frozen boolean NOT NULL DEFAULT false;
-ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS can_publish boolean NOT NULL DEFAULT false;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS can_publish boolean NOT NULL DEFAULT true;
+ALTER TABLE public.profiles ALTER COLUMN can_publish SET DEFAULT true;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS admin_note text;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_sign_in_at timestamptz;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT timezone('utc', now());
@@ -424,6 +425,7 @@ CREATE TABLE IF NOT EXISTS public.car_rentals (
   id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
   owner_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
   user_id text NOT NULL REFERENCES public.profiles(username) ON DELETE CASCADE,
+  listing_mode text NOT NULL DEFAULT 'hire' CHECK (listing_mode IN ('hire', 'sale')),
   business_name text NOT NULL,
   trading_name text,
   registration_number text,
@@ -443,6 +445,10 @@ CREATE TABLE IF NOT EXISTS public.car_rentals (
   vehicle_make_model text NOT NULL,
   vehicle_year integer NOT NULL CHECK (vehicle_year >= 1980 AND vehicle_year <= 2100),
   transmission public.vehicle_transmission NOT NULL DEFAULT 'auto',
+  fuel_type text,
+  mileage_km numeric(12, 0) CHECK (mileage_km IS NULL OR mileage_km >= 0),
+  vehicle_condition text,
+  financing_available boolean NOT NULL DEFAULT false,
   daily_rate numeric(12, 2) NOT NULL CHECK (daily_rate >= 0),
   currency text NOT NULL DEFAULT 'ZAR',
   description text NOT NULL,
@@ -452,6 +458,23 @@ CREATE TABLE IF NOT EXISTS public.car_rentals (
   created_at timestamptz NOT NULL DEFAULT timezone('utc', now()),
   updated_at timestamptz NOT NULL DEFAULT timezone('utc', now())
 );
+
+ALTER TABLE public.car_rentals ADD COLUMN IF NOT EXISTS listing_mode text NOT NULL DEFAULT 'hire';
+ALTER TABLE public.car_rentals ADD COLUMN IF NOT EXISTS fuel_type text;
+ALTER TABLE public.car_rentals ADD COLUMN IF NOT EXISTS mileage_km numeric(12, 0);
+ALTER TABLE public.car_rentals ADD COLUMN IF NOT EXISTS vehicle_condition text;
+ALTER TABLE public.car_rentals ADD COLUMN IF NOT EXISTS financing_available boolean NOT NULL DEFAULT false;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'car_rentals_listing_mode_check' AND conrelid = 'public.car_rentals'::regclass
+  ) THEN
+    ALTER TABLE public.car_rentals
+      ADD CONSTRAINT car_rentals_listing_mode_check CHECK (listing_mode IN ('hire', 'sale'));
+  END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS public.wellness_services (
   id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
@@ -590,8 +613,15 @@ CREATE TABLE IF NOT EXISTS public.user_documents (
   upload_date bigint NOT NULL DEFAULT ((extract(epoch FROM now()) * 1000)::bigint),
   status text NOT NULL DEFAULT 'Pending',
   url text NOT NULL,
+  sha256_hash text,
+  file_size bigint CHECK (file_size IS NULL OR file_size >= 0),
+  signature_metadata jsonb,
   created_at timestamptz NOT NULL DEFAULT timezone('utc', now())
 );
+
+ALTER TABLE public.user_documents ADD COLUMN IF NOT EXISTS sha256_hash text;
+ALTER TABLE public.user_documents ADD COLUMN IF NOT EXISTS file_size bigint;
+ALTER TABLE public.user_documents ADD COLUMN IF NOT EXISTS signature_metadata jsonb;
 
 -- 3.10 Governance Split: Public Config vs Super-Admin-Only User Overrides
 CREATE TABLE IF NOT EXISTS public.platform_governance (
@@ -679,30 +709,48 @@ CREATE TABLE IF NOT EXISTS public.escrow_transactions (
   reference text NOT NULL UNIQUE,
   booking_ref text,
   property_id text REFERENCES public.properties(id) ON DELETE SET NULL,
+  property_title text,
   payer_username text REFERENCES public.profiles(username) ON DELETE SET NULL,
+  buyer_username text,
+  sender_name text,
   payee_username text,
+  seller_username text,
+  recipient_name text,
   country text NOT NULL DEFAULT 'South Africa',
   currency text NOT NULL DEFAULT 'ZAR',
-  gross_amount_zar numeric(14, 2) NOT NULL CHECK (gross_amount_zar >= 0),
+  gross_amount_zar numeric(14, 2) NOT NULL DEFAULT 0 CHECK (gross_amount_zar >= 0),
+  amount_zar numeric(14, 2) NOT NULL DEFAULT 0 CHECK (amount_zar >= 0),
   platform_fee_zar numeric(14, 2) NOT NULL DEFAULT 0 CHECK (platform_fee_zar >= 0),
-  net_payout_zar numeric(14, 2) NOT NULL CHECK (net_payout_zar >= 0),
+  net_payout_zar numeric(14, 2) NOT NULL DEFAULT 0 CHECK (net_payout_zar >= 0),
   status text NOT NULL DEFAULT 'Held in Escrow',
   created_at timestamptz NOT NULL DEFAULT timezone('utc', now()),
   updated_at timestamptz NOT NULL DEFAULT timezone('utc', now())
 );
 
+ALTER TABLE public.escrow_transactions ADD COLUMN IF NOT EXISTS property_title text;
+ALTER TABLE public.escrow_transactions ADD COLUMN IF NOT EXISTS buyer_username text;
+ALTER TABLE public.escrow_transactions ADD COLUMN IF NOT EXISTS sender_name text;
+ALTER TABLE public.escrow_transactions ADD COLUMN IF NOT EXISTS seller_username text;
+ALTER TABLE public.escrow_transactions ADD COLUMN IF NOT EXISTS recipient_name text;
+ALTER TABLE public.escrow_transactions ADD COLUMN IF NOT EXISTS amount_zar numeric(14, 2) NOT NULL DEFAULT 0;
+
 CREATE TABLE IF NOT EXISTS public.moderation_reports (
   id uuid NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
   target_type text NOT NULL,
+  content_type text,
   target_id text NOT NULL,
   reporter_username text REFERENCES public.profiles(username) ON DELETE SET NULL,
   reason text NOT NULL,
+  details text,
   status text NOT NULL DEFAULT 'Open',
   resolution_notes text,
   resolved_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
   created_at timestamptz NOT NULL DEFAULT timezone('utc', now()),
   updated_at timestamptz NOT NULL DEFAULT timezone('utc', now())
 );
+
+ALTER TABLE public.moderation_reports ADD COLUMN IF NOT EXISTS content_type text;
+ALTER TABLE public.moderation_reports ADD COLUMN IF NOT EXISTS details text;
 
 -- 3.11 Cross-Vertical Bookings, Server-Verified Payment Settlements, Travel, Compliance & Payouts
 CREATE TABLE IF NOT EXISTS public.platform_bookings (
@@ -732,13 +780,15 @@ CREATE TABLE IF NOT EXISTS public.payment_settlements (
   transaction_ref text NOT NULL UNIQUE,
   authorization_code text,
   user_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
-  booking_category text NOT NULL CHECK (booking_category IN ('flight', 'short-stay', 'car-hire')),
+  booking_category text NOT NULL CHECK (
+    booking_category IN ('flight', 'short-stay', 'car-hire', 'wellness', 'long-term', 'investment', 'distributions', 'subscription', 'boost')
+  ),
   item_id text,
   item_title text NOT NULL,
   amount numeric(14, 2) NOT NULL CHECK (amount > 0),
   currency text NOT NULL DEFAULT 'ZAR',
   payment_method text NOT NULL CHECK (
-    payment_method IN ('Card', 'Direct Bank EFT', 'Payflex (Pay in 4)', 'M-Pesa / Mobile Money', 'Pay later (mobicred)')
+    payment_method IN ('Card', 'Stripe', 'Stripe Checkout', 'Direct Bank EFT', 'Payflex (Pay in 4)', 'M-Pesa / Mobile Money', 'Pay later (mobicred)')
   ),
   customer_name text NOT NULL,
   customer_email text NOT NULL,
@@ -748,6 +798,17 @@ CREATE TABLE IF NOT EXISTS public.payment_settlements (
   settled_at timestamptz NOT NULL DEFAULT timezone('utc', now()),
   created_at timestamptz NOT NULL DEFAULT timezone('utc', now())
 );
+
+-- Upgrade existing CHECK constraints idempotently for live databases
+ALTER TABLE public.payment_settlements DROP CONSTRAINT IF EXISTS payment_settlements_booking_category_check;
+ALTER TABLE public.payment_settlements
+  ADD CONSTRAINT payment_settlements_booking_category_check
+  CHECK (booking_category IN ('flight', 'short-stay', 'car-hire', 'wellness', 'long-term', 'investment', 'distributions', 'subscription', 'boost'));
+
+ALTER TABLE public.payment_settlements DROP CONSTRAINT IF EXISTS payment_settlements_payment_method_check;
+ALTER TABLE public.payment_settlements
+  ADD CONSTRAINT payment_settlements_payment_method_check
+  CHECK (payment_method IN ('Card', 'Stripe', 'Stripe Checkout', 'Direct Bank EFT', 'Payflex (Pay in 4)', 'M-Pesa / Mobile Money', 'Pay later (mobicred)'));
 
 CREATE TABLE IF NOT EXISTS public.user_travel_preferences (
   user_id uuid NOT NULL PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -859,6 +920,7 @@ CREATE TABLE IF NOT EXISTS public.payout_bank_accounts (
 CREATE OR REPLACE FUNCTION public.set_updated_at()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   NEW.updated_at := timezone('utc', now());
@@ -869,6 +931,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.handle_updated_at()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   NEW.updated_at := timezone('utc', now());
@@ -880,6 +943,7 @@ CREATE OR REPLACE FUNCTION public.is_service_role()
 RETURNS boolean
 LANGUAGE sql
 STABLE
+SET search_path = public, pg_temp
 AS $$
   SELECT COALESCE(auth.role() = 'service_role' OR (auth.jwt() ->> 'role') = 'service_role', false);
 $$;
@@ -889,7 +953,7 @@ RETURNS boolean
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
   SELECT COALESCE(
     EXISTS (
@@ -911,7 +975,7 @@ RETURNS boolean
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
   SELECT
     public.is_service_role()
@@ -929,7 +993,7 @@ RETURNS boolean
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
   SELECT
     public.is_service_role()
@@ -948,7 +1012,7 @@ RETURNS boolean
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
   SELECT
     public.is_service_role()
@@ -967,7 +1031,7 @@ RETURNS text
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
   SELECT COALESCE(
     (SELECT username FROM public.profiles WHERE id = auth.uid() LIMIT 1),
@@ -980,7 +1044,7 @@ RETURNS text
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
   SELECT COALESCE(
     (SELECT role::text FROM public.profiles WHERE id = auth.uid() LIMIT 1),
@@ -994,7 +1058,7 @@ RETURNS boolean
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
   SELECT EXISTS (
     SELECT 1
@@ -1017,7 +1081,7 @@ CREATE OR REPLACE FUNCTION public.handle_new_auth_user()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_email text;
@@ -1135,10 +1199,13 @@ CREATE OR REPLACE FUNCTION public.protect_profile_sensitive_columns()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF NOT (public.is_service_role() OR public.is_super_admin()) THEN
+    NEW.id := OLD.id;
+    NEW.username := OLD.username;
+    NEW.email := OLD.email;
     NEW.role := OLD.role;
     NEW.is_verified := OLD.is_verified;
     NEW.kyc_status := OLD.kyc_status;
@@ -1156,12 +1223,12 @@ CREATE TRIGGER trg_protect_profile_columns
   BEFORE UPDATE ON public.profiles
   FOR EACH ROW EXECUTE FUNCTION public.protect_profile_sensitive_columns();
 
--- 5.3 Pin listing moderation & paid visibility fields on public.properties
+-- 5.3 Pin listing moderation, counters & paid visibility fields on public.properties
 CREATE OR REPLACE FUNCTION public.protect_property_sensitive_columns()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF NOT (public.is_service_role() OR public.is_super_admin()) THEN
@@ -1171,6 +1238,11 @@ BEGIN
       END IF;
       NEW.featured := false;
       NEW.verified := false;
+      NEW.smart_contract_ready := false;
+      NEW.views := 0;
+      NEW.saves := 0;
+      NEW.rating_average := 0;
+      NEW.rating_count := 0;
       NEW.verification_details := NULL;
       IF NEW.status IS NULL OR NEW.status NOT IN ('Draft'::public.property_status_enum, 'Pending Approval'::public.property_status_enum) THEN
         NEW.status := 'Pending Approval'::public.property_status_enum;
@@ -1179,6 +1251,11 @@ BEGIN
       NEW.owner_id := OLD.owner_id;
       NEW.featured := OLD.featured;
       NEW.verified := OLD.verified;
+      NEW.smart_contract_ready := OLD.smart_contract_ready;
+      NEW.views := OLD.views;
+      NEW.saves := OLD.saves;
+      NEW.rating_average := OLD.rating_average;
+      NEW.rating_count := OLD.rating_count;
       NEW.verification_details := OLD.verification_details;
       IF NEW.status IS DISTINCT FROM OLD.status
          AND NEW.status NOT IN ('Draft'::public.property_status_enum, 'Pending Approval'::public.property_status_enum) THEN
@@ -1195,12 +1272,191 @@ CREATE TRIGGER trg_protect_property_columns
   BEFORE INSERT OR UPDATE ON public.properties
   FOR EACH ROW EXECUTE FUNCTION public.protect_property_sensitive_columns();
 
+-- 5.3b Pin moderation & verification flags on hotels, car_rentals, wellness_services, accommodation_services
+CREATE OR REPLACE FUNCTION public.protect_service_listing_columns()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NOT (public.is_service_role() OR public.is_super_admin()) THEN
+    IF TG_OP = 'INSERT' THEN
+      IF NEW.owner_id IS NULL OR NEW.owner_id <> auth.uid() THEN
+        RAISE EXCEPTION 'Authenticated owner_id is required.';
+      END IF;
+      NEW.status := 'pending_review'::public.service_status;
+      IF TG_TABLE_NAME IN ('car_rentals', 'wellness_services', 'accommodation_services') THEN
+        NEW := jsonb_populate_record(NEW, jsonb_build_object('is_verified', false));
+      END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+      NEW.owner_id := OLD.owner_id;
+      IF NEW.status IS DISTINCT FROM OLD.status
+         AND NEW.status NOT IN ('pending_review'::public.service_status, 'archived'::public.service_status) THEN
+        NEW.status := OLD.status;
+      END IF;
+      IF TG_TABLE_NAME IN ('car_rentals', 'wellness_services', 'accommodation_services') THEN
+        NEW := jsonb_populate_record(NEW, jsonb_build_object('is_verified', COALESCE((to_jsonb(OLD)->>'is_verified')::boolean, false)));
+      END IF;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_protect_hotel_columns ON public.hotel_registrations;
+CREATE TRIGGER trg_protect_hotel_columns
+  BEFORE INSERT OR UPDATE ON public.hotel_registrations
+  FOR EACH ROW EXECUTE FUNCTION public.protect_service_listing_columns();
+
+DROP TRIGGER IF EXISTS trg_protect_car_rental_columns ON public.car_rentals;
+CREATE TRIGGER trg_protect_car_rental_columns
+  BEFORE INSERT OR UPDATE ON public.car_rentals
+  FOR EACH ROW EXECUTE FUNCTION public.protect_service_listing_columns();
+
+DROP TRIGGER IF EXISTS trg_protect_wellness_columns ON public.wellness_services;
+CREATE TRIGGER trg_protect_wellness_columns
+  BEFORE INSERT OR UPDATE ON public.wellness_services
+  FOR EACH ROW EXECUTE FUNCTION public.protect_service_listing_columns();
+
+DROP TRIGGER IF EXISTS trg_protect_accommodation_columns ON public.accommodation_services;
+CREATE TRIGGER trg_protect_accommodation_columns
+  BEFORE INSERT OR UPDATE ON public.accommodation_services
+  FOR EACH ROW EXECUTE FUNCTION public.protect_service_listing_columns();
+
+-- 5.3c Protect tour_requests, messages & notifications from client status/content tampering
+CREATE OR REPLACE FUNCTION public.protect_tour_request_columns()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NOT (public.is_service_role() OR public.is_super_admin()) THEN
+    IF TG_OP = 'INSERT' THEN
+      NEW.status := 'Pending';
+      IF auth.uid() IS NULL THEN
+        NEW.requester_user_id := NULL;
+      END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+      NEW.requester_user_id := OLD.requester_user_id;
+      NEW.booking_ref := OLD.booking_ref;
+      NEW.property_id := OLD.property_id;
+      IF NOT EXISTS (SELECT 1 FROM public.properties p WHERE p.id = OLD.property_id AND p.owner_id = auth.uid()) THEN
+        IF NEW.status IS DISTINCT FROM OLD.status AND NEW.status NOT IN ('Pending', 'Cancelled') THEN
+          NEW.status := OLD.status;
+        END IF;
+      END IF;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_protect_tour_request_columns ON public.tour_requests;
+CREATE TRIGGER trg_protect_tour_request_columns
+  BEFORE INSERT OR UPDATE ON public.tour_requests
+  FOR EACH ROW EXECUTE FUNCTION public.protect_tour_request_columns();
+
+CREATE OR REPLACE FUNCTION public.protect_message_update_columns()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NOT (public.is_service_role() OR public.is_super_admin()) THEN
+    NEW.property_id := OLD.property_id;
+    NEW.property_title := OLD.property_title;
+    NEW.sender_username := OLD.sender_username;
+    NEW.receiver_username := OLD.receiver_username;
+    NEW.text := OLD.text;
+    NEW.timestamp := OLD.timestamp;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_protect_message_update ON public.messages;
+CREATE TRIGGER trg_protect_message_update
+  BEFORE UPDATE ON public.messages
+  FOR EACH ROW EXECUTE FUNCTION public.protect_message_update_columns();
+
+CREATE OR REPLACE FUNCTION public.protect_notification_update_columns()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NOT (public.is_service_role() OR public.is_super_admin()) THEN
+    NEW.username := OLD.username;
+    NEW.property_id := OLD.property_id;
+    NEW.type := OLD.type;
+    NEW.title := OLD.title;
+    NEW.message := OLD.message;
+    NEW.timestamp := OLD.timestamp;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_protect_notification_update ON public.notifications;
+CREATE TRIGGER trg_protect_notification_update
+  BEFORE UPDATE ON public.notifications
+  FOR EACH ROW EXECUTE FUNCTION public.protect_notification_update_columns();
+
+-- 5.3d Keep escrow_transactions & moderation_reports compatibility columns in sync
+CREATE OR REPLACE FUNCTION public.sync_escrow_compatibility_columns()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  NEW.payer_username := COALESCE(NEW.payer_username, NEW.buyer_username);
+  NEW.buyer_username := COALESCE(NEW.buyer_username, NEW.payer_username);
+  NEW.sender_name := COALESCE(NEW.sender_name, NEW.payer_username, NEW.buyer_username);
+
+  NEW.payee_username := COALESCE(NEW.payee_username, NEW.seller_username, NEW.recipient_name);
+  NEW.seller_username := COALESCE(NEW.seller_username, NEW.payee_username);
+  NEW.recipient_name := COALESCE(NEW.recipient_name, NEW.payee_username, NEW.seller_username);
+
+  NEW.gross_amount_zar := COALESCE(NULLIF(NEW.gross_amount_zar, 0), NEW.amount_zar, 0);
+  NEW.amount_zar := COALESCE(NULLIF(NEW.amount_zar, 0), NEW.gross_amount_zar, 0);
+  NEW.property_title := COALESCE(NEW.property_title, NEW.reference);
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sync_escrow_aliases ON public.escrow_transactions;
+CREATE TRIGGER trg_sync_escrow_aliases
+  BEFORE INSERT OR UPDATE ON public.escrow_transactions
+  FOR EACH ROW EXECUTE FUNCTION public.sync_escrow_compatibility_columns();
+
+CREATE OR REPLACE FUNCTION public.sync_moderation_report_aliases()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  NEW.target_type := COALESCE(NULLIF(trim(NEW.target_type), ''), NULLIF(trim(NEW.content_type), ''), 'Property Listing');
+  NEW.content_type := COALESCE(NULLIF(trim(NEW.content_type), ''), NEW.target_type);
+  NEW.details := COALESCE(NEW.details, NEW.reason);
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_sync_moderation_aliases ON public.moderation_reports;
+CREATE TRIGGER trg_sync_moderation_aliases
+  BEFORE INSERT OR UPDATE ON public.moderation_reports
+  FOR EACH ROW EXECUTE FUNCTION public.sync_moderation_report_aliases();
+
 -- 5.4 Pin financial amounts and confirmation status on stay_bookings & platform_bookings
 CREATE OR REPLACE FUNCTION public.protect_stay_booking_columns()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF NOT (public.is_service_role() OR public.is_super_admin()) THEN
@@ -1231,7 +1487,7 @@ CREATE OR REPLACE FUNCTION public.protect_platform_booking_columns()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF NOT (public.is_service_role() OR public.is_super_admin()) THEN
@@ -1261,7 +1517,7 @@ CREATE OR REPLACE FUNCTION public.protect_kyc_sensitive_columns()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF NOT (public.is_service_role() OR public.is_super_admin()) THEN
@@ -1296,7 +1552,7 @@ CREATE OR REPLACE FUNCTION public.sync_property_save_count()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_prop_id text;
@@ -1318,7 +1574,7 @@ CREATE OR REPLACE FUNCTION public.sync_property_rating_summary()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_prop_id text;
@@ -1344,7 +1600,7 @@ CREATE OR REPLACE FUNCTION public.sync_profile_kyc_status()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   UPDATE public.profiles
@@ -1371,7 +1627,7 @@ CREATE OR REPLACE FUNCTION public.require_approved_kyc_for_investment_request()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF NOT (public.is_super_admin() OR public.is_service_role() OR public.has_approved_kyc(NEW.investor_username)) THEN
@@ -1386,9 +1642,13 @@ CREATE TRIGGER trg_require_approved_kyc_for_investment_request
   BEFORE INSERT ON public.investment_requests
   FOR EACH ROW EXECUTE FUNCTION public.require_approved_kyc_for_investment_request();
 
--- Standard updated_at triggers
+-- Standard updated_at triggers (every mutable table)
 DROP TRIGGER IF EXISTS trg_profiles_updated_at ON public.profiles;
 CREATE TRIGGER trg_profiles_updated_at BEFORE UPDATE ON public.profiles FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_agent_profiles_updated_at ON public.agent_profiles;
+CREATE TRIGGER trg_agent_profiles_updated_at BEFORE UPDATE ON public.agent_profiles FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_kyc_verifications_updated_at ON public.kyc_verifications;
+CREATE TRIGGER trg_kyc_verifications_updated_at BEFORE UPDATE ON public.kyc_verifications FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 DROP TRIGGER IF EXISTS trg_properties_updated_at ON public.properties;
 CREATE TRIGGER trg_properties_updated_at BEFORE UPDATE ON public.properties FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 DROP TRIGGER IF EXISTS trg_hotel_reg_updated_at ON public.hotel_registrations;
@@ -1403,8 +1663,20 @@ DROP TRIGGER IF EXISTS trg_wellness_updated_at ON public.wellness_services;
 CREATE TRIGGER trg_wellness_updated_at BEFORE UPDATE ON public.wellness_services FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 DROP TRIGGER IF EXISTS trg_accom_updated_at ON public.accommodation_services;
 CREATE TRIGGER trg_accom_updated_at BEFORE UPDATE ON public.accommodation_services FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_investor_settings_updated_at ON public.investor_settings;
+CREATE TRIGGER trg_investor_settings_updated_at BEFORE UPDATE ON public.investor_settings FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_platform_governance_updated_at ON public.platform_governance;
+CREATE TRIGGER trg_platform_governance_updated_at BEFORE UPDATE ON public.platform_governance FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_user_gov_overrides_updated_at ON public.user_governance_overrides;
+CREATE TRIGGER trg_user_gov_overrides_updated_at BEFORE UPDATE ON public.user_governance_overrides FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_country_configs_updated_at ON public.country_configs;
+CREATE TRIGGER trg_country_configs_updated_at BEFORE UPDATE ON public.country_configs FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_role_policies_updated_at ON public.role_policies;
+CREATE TRIGGER trg_role_policies_updated_at BEFORE UPDATE ON public.role_policies FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 DROP TRIGGER IF EXISTS trg_escrow_updated_at ON public.escrow_transactions;
 CREATE TRIGGER trg_escrow_updated_at BEFORE UPDATE ON public.escrow_transactions FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_moderation_reports_updated_at ON public.moderation_reports;
+CREATE TRIGGER trg_moderation_reports_updated_at BEFORE UPDATE ON public.moderation_reports FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 DROP TRIGGER IF EXISTS trg_tour_requests_updated_at ON public.tour_requests;
 CREATE TRIGGER trg_tour_requests_updated_at BEFORE UPDATE ON public.tour_requests FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 DROP TRIGGER IF EXISTS trg_platform_bookings_updated_at ON public.platform_bookings;
@@ -1423,37 +1695,69 @@ DROP TRIGGER IF EXISTS trg_payout_bank_accounts_updated_at ON public.payout_bank
 CREATE TRIGGER trg_payout_bank_accounts_updated_at BEFORE UPDATE ON public.payout_bank_accounts FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- ---------------------------------------------------------------------------------------
--- 6. INDEXES
+-- 6. INDEXES (FK Coverage, Search Trigrams, Hot Filters & Single-Default Constraint)
 -- ---------------------------------------------------------------------------------------
 CREATE INDEX IF NOT EXISTS idx_profiles_id ON public.profiles(id);
+CREATE INDEX IF NOT EXISTS idx_profiles_email_lower ON public.profiles(lower(email));
 CREATE INDEX IF NOT EXISTS idx_profiles_role ON public.profiles(role);
 CREATE INDEX IF NOT EXISTS idx_profiles_kyc_status ON public.profiles(kyc_status);
+CREATE INDEX IF NOT EXISTS idx_kyc_verifications_user_id ON public.kyc_verifications(user_id);
+CREATE INDEX IF NOT EXISTS idx_kyc_verifications_status ON public.kyc_verifications(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kyc_audit_events_kyc_id ON public.kyc_audit_events(kyc_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_properties_owner_id ON public.properties(owner_id);
+CREATE INDEX IF NOT EXISTS idx_properties_owner_status ON public.properties(owner_id, status);
+CREATE INDEX IF NOT EXISTS idx_properties_country_status ON public.properties(country, status);
 CREATE INDEX IF NOT EXISTS idx_properties_agent_name ON public.properties(agent_name);
 CREATE INDEX IF NOT EXISTS idx_properties_active_catalog ON public.properties(listing_type, property_type, country, price DESC) WHERE status = 'Active';
 CREATE INDEX IF NOT EXISTS idx_properties_date_listed ON public.properties(date_listed DESC);
 CREATE INDEX IF NOT EXISTS idx_properties_title_trgm ON public.properties USING gin(title gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_properties_city_trgm ON public.properties USING gin((address->>'city') gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_saved_properties_property_id ON public.saved_properties(property_id);
+CREATE INDEX IF NOT EXISTS idx_saved_searches_username ON public.saved_searches(username);
+CREATE INDEX IF NOT EXISTS idx_property_alerts_username ON public.property_alerts(username);
 CREATE INDEX IF NOT EXISTS idx_reviews_agent_ts ON public.reviews(agent_name, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_reviews_property_id ON public.reviews(property_id);
 CREATE INDEX IF NOT EXISTS idx_tour_requests_username ON public.tour_requests(username, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_tour_requests_requester_user_id ON public.tour_requests(requester_user_id);
 CREATE INDEX IF NOT EXISTS idx_tour_requests_property_id ON public.tour_requests(property_id);
+CREATE INDEX IF NOT EXISTS idx_tour_requests_booking_ref ON public.tour_requests(booking_ref);
 CREATE INDEX IF NOT EXISTS idx_messages_participants ON public.messages(sender_username, receiver_username, timestamp ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_receiver_unread ON public.messages(receiver_username, is_read, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_calendar_events_username_date ON public.calendar_events(username, date);
 CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON public.notifications(username, is_read, timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_stay_bookings_email ON public.stay_bookings(guest_email, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_stay_bookings_property ON public.stay_bookings(property_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_investment_requests_investor ON public.investment_requests(investor_username, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_investment_requests_agent ON public.investment_requests(assigned_agent_username);
+CREATE INDEX IF NOT EXISTS idx_user_documents_owner_id ON public.user_documents(owner_id);
+CREATE INDEX IF NOT EXISTS idx_user_documents_username ON public.user_documents(username, upload_date DESC);
+CREATE INDEX IF NOT EXISTS idx_hotel_registrations_owner_id ON public.hotel_registrations(owner_id);
+CREATE INDEX IF NOT EXISTS idx_hotel_registrations_status ON public.hotel_registrations(country, city, status);
 CREATE INDEX IF NOT EXISTS idx_hotel_rooms_hotel_id ON public.hotel_rooms(hotel_id);
+CREATE INDEX IF NOT EXISTS idx_stay_bookings_guest_user_id ON public.stay_bookings(guest_user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stay_bookings_email ON public.stay_bookings(lower(guest_email), created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stay_bookings_property ON public.stay_bookings(property_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stay_bookings_status ON public.stay_bookings(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_car_rentals_owner_id ON public.car_rentals(owner_id);
 CREATE INDEX IF NOT EXISTS idx_car_rentals_city_status ON public.car_rentals(country, city, status);
+CREATE INDEX IF NOT EXISTS idx_wellness_owner_id ON public.wellness_services(owner_id);
 CREATE INDEX IF NOT EXISTS idx_wellness_city_status ON public.wellness_services(country, city, status);
+CREATE INDEX IF NOT EXISTS idx_accommodation_owner_id ON public.accommodation_services(owner_id);
 CREATE INDEX IF NOT EXISTS idx_escrow_country_status ON public.escrow_transactions(country, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_escrow_parties ON public.escrow_transactions(payer_username, payee_username, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_moderation_reports_status ON public.moderation_reports(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON public.governance_audit_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_platform_bookings_user_created ON public.platform_bookings(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_platform_bookings_email ON public.platform_bookings(lower(customer_email), created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_platform_bookings_status ON public.platform_bookings(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payment_settlements_user ON public.payment_settlements(user_id, settled_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payment_settlements_email ON public.payment_settlements(lower(customer_email), settled_at DESC);
+CREATE INDEX IF NOT EXISTS idx_payment_settlements_tx_ref_status ON public.payment_settlements(transaction_ref, status);
 CREATE INDEX IF NOT EXISTS idx_flight_bookings_user ON public.flight_bookings(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_price_alerts_user ON public.flight_price_alerts(user_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_compliance_requests_user_id ON public.compliance_requests(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_compliance_requests_status ON public.compliance_requests(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_privacy_consents_user ON public.privacy_consents(user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payout_bank_accounts_user ON public.payout_bank_accounts(user_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payout_bank_accounts_single_default ON public.payout_bank_accounts(user_id) WHERE is_default = true;
 
 -- ---------------------------------------------------------------------------------------
 -- 7. SECURE RPC FUNCTIONS
@@ -1464,7 +1768,7 @@ CREATE OR REPLACE FUNCTION public.increment_views(prop_id text)
 RETURNS void
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   UPDATE public.properties
@@ -1486,7 +1790,7 @@ CREATE OR REPLACE FUNCTION public.review_property_listing(
 RETURNS public.properties
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_row public.properties;
@@ -1525,7 +1829,7 @@ CREATE OR REPLACE FUNCTION public.review_service_listing(
 RETURNS void
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF NOT (public.is_super_admin() OR public.is_service_role()) THEN
@@ -1553,7 +1857,7 @@ CREATE OR REPLACE FUNCTION public.submit_kyc_verification(
 RETURNS public.kyc_verifications
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_user_id uuid := auth.uid();
@@ -1570,6 +1874,15 @@ BEGIN
   END IF;
 
   SELECT role INTO v_role FROM public.profiles WHERE id = v_user_id;
+
+  IF EXISTS (
+    SELECT 1 FROM public.kyc_verifications
+    WHERE username = v_username
+      AND status = 'Approved'
+      AND (expires_at IS NULL OR expires_at > now())
+  ) THEN
+    RAISE EXCEPTION 'Your KYC verification is already approved and active.';
+  END IF;
 
   INSERT INTO public.kyc_verifications (
     user_id, username, role, status, document_type, document_storage_path, selfie_storage_path, provider_payload
@@ -1620,7 +1933,7 @@ CREATE OR REPLACE FUNCTION public.faceonlive_update_kyc_result(
 RETURNS public.kyc_verifications
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_status public.kyc_status_enum;
@@ -1683,7 +1996,7 @@ CREATE OR REPLACE FUNCTION public.admin_update_user_governance(
 RETURNS public.profiles
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_row public.profiles;
@@ -1743,7 +2056,7 @@ CREATE OR REPLACE FUNCTION public.admin_assign_investment_agent(
 RETURNS public.investment_requests
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_row public.investment_requests;
@@ -1765,7 +2078,7 @@ CREATE OR REPLACE FUNCTION public.claim_guest_bookings()
 RETURNS integer
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_uid uuid := auth.uid();
@@ -1799,19 +2112,21 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.review_property_listing(text, public.property_status_enum, boolean, boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.review_property_listing(text, public.property_status_enum, boolean, boolean) TO authenticated;
-REVOKE ALL ON FUNCTION public.review_service_listing(text, uuid, public.service_status, boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.review_service_listing(text, uuid, public.service_status, boolean) TO authenticated;
-REVOKE ALL ON FUNCTION public.submit_kyc_verification(text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.has_approved_kyc(text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.has_approved_kyc(text) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.review_property_listing(text, public.property_status_enum, boolean, boolean) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.review_property_listing(text, public.property_status_enum, boolean, boolean) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.review_service_listing(text, uuid, public.service_status, boolean) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.review_service_listing(text, uuid, public.service_status, boolean) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.submit_kyc_verification(text, text, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.submit_kyc_verification(text, text, text) TO authenticated;
-REVOKE ALL ON FUNCTION public.faceonlive_update_kyc_result(text, numeric, numeric, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.faceonlive_update_kyc_result(text, numeric, numeric, text, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.faceonlive_update_kyc_result(text, numeric, numeric, text, text) TO authenticated, service_role;
-REVOKE ALL ON FUNCTION public.admin_update_user_governance(text, public.role_type, public.account_status_enum, public.kyc_status_enum, boolean, boolean, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.admin_update_user_governance(text, public.role_type, public.account_status_enum, public.kyc_status_enum, boolean, boolean, text) TO authenticated;
-REVOKE ALL ON FUNCTION public.admin_assign_investment_agent(uuid, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.admin_assign_investment_agent(uuid, text) TO authenticated;
-REVOKE ALL ON FUNCTION public.claim_guest_bookings() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.admin_update_user_governance(text, public.role_type, public.account_status_enum, public.kyc_status_enum, boolean, boolean, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.admin_update_user_governance(text, public.role_type, public.account_status_enum, public.kyc_status_enum, boolean, boolean, text) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.admin_assign_investment_agent(uuid, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.admin_assign_investment_agent(uuid, text) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.claim_guest_bookings() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.claim_guest_bookings() TO authenticated;
 
 -- ---------------------------------------------------------------------------------------
@@ -1971,31 +2286,31 @@ CREATE POLICY "reviews_delete_active" ON public.reviews
 
 -- 8.5 hotels & stay_bookings
 CREATE POLICY "hotels_select" ON public.hotel_registrations
-  FOR SELECT USING (status = 'active' OR (owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR SELECT USING (status = 'active' OR (owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "hotels_insert" ON public.hotel_registrations
-  FOR INSERT WITH CHECK ((auth.uid() IS NOT NULL AND owner_id = auth.uid() AND public.can_publish_listings()) OR public.is_super_admin());
+  FOR INSERT WITH CHECK ((auth.uid() IS NOT NULL AND owner_id = auth.uid() AND public.can_publish_listings()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "hotels_update" ON public.hotel_registrations
-  FOR UPDATE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
-  WITH CHECK ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR UPDATE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role())
+  WITH CHECK ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "hotels_delete" ON public.hotel_registrations
-  FOR DELETE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR DELETE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 
 CREATE POLICY "hotel_rooms_select" ON public.hotel_rooms
   FOR SELECT USING (
-    EXISTS (
+    public.is_service_role() OR EXISTS (
       SELECT 1 FROM public.hotel_registrations h
       WHERE h.id = hotel_id AND (h.status = 'active' OR (h.owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
     )
   );
 CREATE POLICY "hotel_rooms_write" ON public.hotel_rooms
   FOR ALL USING (
-    EXISTS (
+    public.is_service_role() OR EXISTS (
       SELECT 1 FROM public.hotel_registrations h
       WHERE h.id = hotel_id AND ((h.owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
     )
   )
   WITH CHECK (
-    EXISTS (
+    public.is_service_role() OR EXISTS (
       SELECT 1 FROM public.hotel_registrations h
       WHERE h.id = hotel_id AND ((h.owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
     )
@@ -2036,34 +2351,34 @@ CREATE POLICY "stay_bookings_update_scoped" ON public.stay_bookings
 
 -- 8.6 car_rentals, wellness_services, accommodation_services
 CREATE POLICY "car_rentals_select" ON public.car_rentals
-  FOR SELECT USING (status = 'active' OR (owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR SELECT USING (status = 'active' OR (owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "car_rentals_insert" ON public.car_rentals
-  FOR INSERT WITH CHECK ((owner_id = auth.uid() AND public.can_publish_listings()) OR public.is_super_admin());
+  FOR INSERT WITH CHECK ((owner_id = auth.uid() AND public.can_publish_listings()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "car_rentals_update" ON public.car_rentals
-  FOR UPDATE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
-  WITH CHECK ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR UPDATE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role())
+  WITH CHECK ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "car_rentals_delete" ON public.car_rentals
-  FOR DELETE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR DELETE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 
 CREATE POLICY "wellness_select" ON public.wellness_services
-  FOR SELECT USING (status = 'active' OR (owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR SELECT USING (status = 'active' OR (owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "wellness_insert" ON public.wellness_services
-  FOR INSERT WITH CHECK ((owner_id = auth.uid() AND public.can_publish_listings()) OR public.is_super_admin());
+  FOR INSERT WITH CHECK ((owner_id = auth.uid() AND public.can_publish_listings()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "wellness_update" ON public.wellness_services
-  FOR UPDATE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
-  WITH CHECK ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR UPDATE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role())
+  WITH CHECK ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "wellness_delete" ON public.wellness_services
-  FOR DELETE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR DELETE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 
 CREATE POLICY "accommodation_select" ON public.accommodation_services
-  FOR SELECT USING (status = 'active' OR (owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR SELECT USING (status = 'active' OR (owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "accommodation_insert" ON public.accommodation_services
-  FOR INSERT WITH CHECK ((owner_id = auth.uid() AND public.can_publish_listings()) OR public.is_super_admin());
+  FOR INSERT WITH CHECK ((owner_id = auth.uid() AND public.can_publish_listings()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "accommodation_update" ON public.accommodation_services
-  FOR UPDATE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
-  WITH CHECK ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR UPDATE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role())
+  WITH CHECK ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "accommodation_delete" ON public.accommodation_services
-  FOR DELETE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin());
+  FOR DELETE USING ((owner_id = auth.uid() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 
 -- 8.7 tour_requests, messages, calendar_events, notifications
 CREATE POLICY "tour_requests_select_scoped" ON public.tour_requests
@@ -2080,16 +2395,28 @@ CREATE POLICY "tour_requests_select_scoped" ON public.tour_requests
   );
 CREATE POLICY "tour_requests_insert_scoped" ON public.tour_requests
   FOR INSERT WITH CHECK (
-    (auth.uid() IS NULL AND requester_user_id IS NULL AND char_length(trim(username)) >= 3 AND char_length(trim(property_title)) >= 2)
+    public.is_service_role()
+    OR (auth.uid() IS NULL AND requester_user_id IS NULL AND status = 'Pending' AND char_length(trim(username)) >= 3 AND char_length(trim(property_title)) >= 2)
     OR (
       public.is_active_account()
       AND (requester_user_id IS NULL OR requester_user_id = auth.uid())
+      AND status = 'Pending'
       AND (lower(username) = lower(COALESCE(public.current_username(), '')) OR public.is_super_admin())
     )
   );
 CREATE POLICY "tour_requests_update_scoped" ON public.tour_requests
   FOR UPDATE USING (
-    public.is_super_admin() OR (
+    public.is_super_admin() OR public.is_service_role() OR (
+      public.is_active_account()
+      AND (
+        requester_user_id = auth.uid()
+        OR lower(username) = lower(COALESCE(public.current_username(), ''))
+        OR EXISTS (SELECT 1 FROM public.properties p WHERE p.id = property_id AND p.owner_id = auth.uid())
+      )
+    )
+  )
+  WITH CHECK (
+    public.is_super_admin() OR public.is_service_role() OR (
       public.is_active_account()
       AND (
         requester_user_id = auth.uid()
@@ -2100,7 +2427,7 @@ CREATE POLICY "tour_requests_update_scoped" ON public.tour_requests
   );
 CREATE POLICY "tour_requests_delete_scoped" ON public.tour_requests
   FOR DELETE USING (
-    public.is_super_admin() OR (
+    public.is_super_admin() OR public.is_service_role() OR (
       public.is_active_account()
       AND (requester_user_id = auth.uid() OR lower(username) = lower(COALESCE(public.current_username(), '')))
     )
@@ -2108,31 +2435,33 @@ CREATE POLICY "tour_requests_delete_scoped" ON public.tour_requests
 
 CREATE POLICY "messages_participants_only" ON public.messages
   FOR SELECT USING (
-    public.is_super_admin() OR (
+    public.is_super_admin() OR public.is_service_role() OR (
       public.is_active_account()
       AND (sender_username = public.current_username() OR receiver_username = public.current_username())
     )
   );
 CREATE POLICY "messages_insert_sender" ON public.messages
-  FOR INSERT WITH CHECK ((sender_username = public.current_username() AND public.is_active_account()) OR public.is_super_admin());
+  FOR INSERT WITH CHECK ((sender_username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "messages_update_recipient" ON public.messages
-  FOR UPDATE USING ((receiver_username = public.current_username() AND public.is_active_account()) OR public.is_super_admin());
+  FOR UPDATE USING ((receiver_username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role())
+  WITH CHECK ((receiver_username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 
 CREATE POLICY "calendar_events_owner" ON public.calendar_events
-  FOR ALL USING ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin())
-  WITH CHECK ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin());
+  FOR ALL USING ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role())
+  WITH CHECK ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 
 CREATE POLICY "notifications_owner" ON public.notifications
-  FOR SELECT USING ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin());
+  FOR SELECT USING ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "notifications_insert_service_or_admin" ON public.notifications
   FOR INSERT WITH CHECK (public.is_service_role() OR public.is_super_admin());
 CREATE POLICY "notifications_update_owner" ON public.notifications
-  FOR UPDATE USING ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin());
+  FOR UPDATE USING ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role())
+  WITH CHECK ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 
 -- 8.8 investor_settings, investment_requests, user_documents
 CREATE POLICY "investor_settings_owner" ON public.investor_settings
-  FOR ALL USING ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin())
-  WITH CHECK ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin());
+  FOR ALL USING ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role())
+  WITH CHECK ((username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 
 CREATE POLICY "investment_requests_select_verified" ON public.investment_requests
   FOR SELECT USING (
@@ -2153,7 +2482,7 @@ CREATE POLICY "investment_requests_select_verified" ON public.investment_request
   );
 CREATE POLICY "investment_requests_insert_verified" ON public.investment_requests
   FOR INSERT WITH CHECK (
-    public.is_super_admin()
+    public.is_super_admin() OR public.is_service_role()
     OR (
       public.is_financial_active_account()
       AND investor_username = public.current_username()
@@ -2163,7 +2492,10 @@ CREATE POLICY "investment_requests_insert_verified" ON public.investment_request
   );
 CREATE POLICY "investment_requests_update_assigned" ON public.investment_requests
   FOR UPDATE USING (
-    public.is_super_admin() OR (assigned_agent_username = public.current_username() AND public.is_active_account())
+    public.is_super_admin() OR public.is_service_role() OR (assigned_agent_username = public.current_username() AND public.is_active_account())
+  )
+  WITH CHECK (
+    public.is_super_admin() OR public.is_service_role() OR (assigned_agent_username = public.current_username() AND public.is_active_account())
   );
 
 CREATE POLICY "user_documents_owner_or_admin" ON public.user_documents
@@ -2188,11 +2520,11 @@ CREATE POLICY "user_governance_overrides_admin_only" ON public.user_governance_o
 
 CREATE POLICY "country_configs_read_all" ON public.country_configs FOR SELECT USING (true);
 CREATE POLICY "country_configs_admin_write" ON public.country_configs
-  FOR ALL USING (public.is_super_admin()) WITH CHECK (public.is_super_admin());
+  FOR ALL USING (public.is_super_admin() OR public.is_service_role()) WITH CHECK (public.is_super_admin() OR public.is_service_role());
 
 CREATE POLICY "role_policies_read_all" ON public.role_policies FOR SELECT USING (true);
 CREATE POLICY "role_policies_admin_write" ON public.role_policies
-  FOR ALL USING (public.is_super_admin()) WITH CHECK (public.is_super_admin());
+  FOR ALL USING (public.is_super_admin() OR public.is_service_role()) WITH CHECK (public.is_super_admin() OR public.is_service_role());
 
 CREATE POLICY "audit_logs_admin_only" ON public.governance_audit_logs
   FOR ALL USING (public.is_super_admin() OR public.is_service_role())
@@ -2201,18 +2533,28 @@ CREATE POLICY "audit_logs_admin_only" ON public.governance_audit_logs
 CREATE POLICY "escrow_scoped_select" ON public.escrow_transactions
   FOR SELECT USING (
     public.is_super_admin() OR public.is_service_role()
-    OR (public.is_active_account() AND (payer_username = public.current_username() OR payee_username = public.current_username()))
+    OR (
+      public.is_active_account()
+      AND (
+        payer_username = public.current_username()
+        OR payee_username = public.current_username()
+        OR buyer_username = public.current_username()
+        OR seller_username = public.current_username()
+        OR recipient_name = public.current_username()
+      )
+    )
   );
 CREATE POLICY "escrow_admin_write" ON public.escrow_transactions
   FOR ALL USING (public.is_super_admin() OR public.is_service_role())
   WITH CHECK (public.is_super_admin() OR public.is_service_role());
 
 CREATE POLICY "moderation_reports_select" ON public.moderation_reports
-  FOR SELECT USING ((reporter_username = public.current_username() AND public.is_active_account()) OR public.is_super_admin());
+  FOR SELECT USING ((reporter_username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "moderation_reports_insert" ON public.moderation_reports
-  FOR INSERT WITH CHECK ((reporter_username = public.current_username() AND public.is_active_account()) OR public.is_super_admin());
+  FOR INSERT WITH CHECK ((reporter_username = public.current_username() AND public.is_active_account()) OR public.is_super_admin() OR public.is_service_role());
 CREATE POLICY "moderation_reports_admin_update" ON public.moderation_reports
-  FOR UPDATE USING (public.is_super_admin());
+  FOR UPDATE USING (public.is_super_admin() OR public.is_service_role())
+  WITH CHECK (public.is_super_admin() OR public.is_service_role());
 
 -- 8.10 platform_bookings, payment_settlements (service_role insert ONLY), travel, compliance, privacy, payouts
 CREATE POLICY "platform_bookings_select_scoped" ON public.platform_bookings
@@ -2297,16 +2639,17 @@ CREATE POLICY "payout_bank_accounts_write" ON public.payout_bank_accounts
 -- ---------------------------------------------------------------------------------------
 -- 9. SUPABASE STORAGE BUCKETS (Private KYC & User Document Vault)
 -- ---------------------------------------------------------------------------------------
-INSERT INTO storage.buckets (id, name, public, file_size_limit)
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES
-  ('property-media', 'property-media', true, 15728640),
-  ('service-images', 'service-images', true, 15728640),
-  ('avatars', 'avatars', true, 5242880),
-  ('kyc-documents', 'kyc-documents', false, 10485760),
-  ('user-documents', 'user-documents', false, 15728640)
+  ('property-media', 'property-media', true, 15728640, ARRAY['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/avif', 'image/gif']),
+  ('service-images', 'service-images', true, 15728640, ARRAY['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/avif', 'image/gif']),
+  ('avatars', 'avatars', true, 5242880, ARRAY['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/avif']),
+  ('kyc-documents', 'kyc-documents', false, 10485760, ARRAY['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf']),
+  ('user-documents', 'user-documents', false, 15728640, ARRAY['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'text/plain', 'text/csv'])
 ON CONFLICT (id) DO UPDATE SET
   public = EXCLUDED.public,
-  file_size_limit = EXCLUDED.file_size_limit;
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
 
 DO $$
 DECLARE
@@ -2334,6 +2677,11 @@ CREATE POLICY "property_media_owner_update" ON storage.objects
   FOR UPDATE USING (
     bucket_id = 'property-media'
     AND ((owner = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
+  )
+  WITH CHECK (
+    bucket_id = 'property-media'
+    AND ((owner = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
+    AND (storage.foldername(name))[1] IN (auth.uid()::text, 'properties', 'hotels', 'listings')
   );
 CREATE POLICY "property_media_owner_delete" ON storage.objects
   FOR DELETE USING (
@@ -2353,6 +2701,11 @@ CREATE POLICY "service_images_owner_update" ON storage.objects
   FOR UPDATE USING (
     bucket_id = 'service-images'
     AND ((owner = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
+  )
+  WITH CHECK (
+    bucket_id = 'service-images'
+    AND ((owner = auth.uid() AND public.is_active_account()) OR public.is_super_admin())
+    AND (storage.foldername(name))[1] IN (auth.uid()::text, 'transport', 'wellness', 'accommodations', 'listings')
   );
 CREATE POLICY "service_images_owner_delete" ON storage.objects
   FOR DELETE USING (
@@ -2367,6 +2720,20 @@ CREATE POLICY "avatars_owner_write" ON storage.objects
     bucket_id = 'avatars'
     AND public.is_active_account()
     AND (storage.foldername(name))[1] = auth.uid()::text
+  );
+CREATE POLICY "avatars_owner_update" ON storage.objects
+  FOR UPDATE USING (
+    bucket_id = 'avatars'
+    AND (((storage.foldername(name))[1] = auth.uid()::text AND public.is_active_account()) OR public.is_super_admin())
+  )
+  WITH CHECK (
+    bucket_id = 'avatars'
+    AND (((storage.foldername(name))[1] = auth.uid()::text AND public.is_active_account()) OR public.is_super_admin())
+  );
+CREATE POLICY "avatars_owner_delete" ON storage.objects
+  FOR DELETE USING (
+    bucket_id = 'avatars'
+    AND (((storage.foldername(name))[1] = auth.uid()::text AND public.is_active_account()) OR public.is_super_admin())
   );
 
 -- Private buckets: strict per-user folder isolation + Super Admin / Service Role only
@@ -2387,6 +2754,10 @@ CREATE POLICY "kyc_documents_insert_private" ON storage.objects
   );
 CREATE POLICY "kyc_documents_update_private" ON storage.objects
   FOR UPDATE USING (
+    bucket_id = 'kyc-documents'
+    AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_super_admin() OR public.is_service_role())
+  )
+  WITH CHECK (
     bucket_id = 'kyc-documents'
     AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_super_admin() OR public.is_service_role())
   );
@@ -2413,6 +2784,10 @@ CREATE POLICY "user_documents_insert_private" ON storage.objects
   );
 CREATE POLICY "user_documents_update_private" ON storage.objects
   FOR UPDATE USING (
+    bucket_id = 'user-documents'
+    AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_super_admin())
+  )
+  WITH CHECK (
     bucket_id = 'user-documents'
     AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_super_admin())
   );
@@ -2453,14 +2828,18 @@ $$;
 -- ---------------------------------------------------------------------------------------
 INSERT INTO public.country_configs (code, name, region, currency, enabled, featured_hub, vat_rate_pct, stamp_duty_pct, target_rental_yield_pct, monthly_revenue_target_zar)
 VALUES
-  ('ZA', 'South Africa', 'Southern Africa', 'ZAR', true, true, 15.0, 3.0, 8.8, 1850000),
-  ('KE', 'Kenya', 'East Africa', 'KES', true, true, 16.0, 4.0, 10.2, 920000),
-  ('NG', 'Nigeria', 'West Africa', 'NGN', true, true, 7.5, 1.5, 11.4, 1140000),
-  ('GH', 'Ghana', 'West Africa', 'GHS', true, false, 15.0, 1.0, 9.8, 540000),
-  ('RW', 'Rwanda', 'East Africa', 'RWF', true, true, 18.0, 2.0, 10.6, 480000),
-  ('MA', 'Morocco', 'North Africa', 'MAD', true, false, 20.0, 4.0, 8.5, 690000),
-  ('EG', 'Egypt', 'North Africa', 'EGP', true, false, 14.0, 2.5, 10.9, 610000),
-  ('AO', 'Angola', 'Central Africa', 'AOA', true, false, 14.0, 2.0, 11.2, 520000)
+  ('ZA', 'South Africa', 'Southern Africa', 'ZAR', true, true, 15.0, 3.5, 9.8, 1850000),
+  ('NG', 'Nigeria', 'West Africa', 'NGN', true, true, 7.5, 2.0, 14.2, 1420000),
+  ('KE', 'Kenya', 'East Africa', 'KES', true, true, 16.0, 4.0, 11.4, 980000),
+  ('GH', 'Ghana', 'West Africa', 'GHS', true, true, 15.0, 1.0, 12.1, 640000),
+  ('RW', 'Rwanda', 'East Africa', 'RWF', true, true, 18.0, 1.5, 10.6, 520000),
+  ('EG', 'Egypt', 'North Africa', 'EGP', true, false, 14.0, 2.5, 9.4, 790000),
+  ('MA', 'Morocco', 'North Africa', 'MAD', true, false, 20.0, 4.0, 8.7, 610000),
+  ('TZ', 'Tanzania', 'East Africa', 'TZS', true, false, 18.0, 1.0, 11.9, 440000),
+  ('AO', 'Angola', 'Central Africa', 'AOA', true, false, 14.0, 2.0, 12.8, 380000),
+  ('BW', 'Botswana', 'Southern Africa', 'BWP', true, false, 14.0, 5.0, 8.9, 310000),
+  ('NA', 'Namibia', 'Southern Africa', 'NAD', true, false, 15.0, 3.0, 8.5, 270000),
+  ('SN', 'Senegal', 'West Africa', 'XOF', true, false, 18.0, 5.0, 10.4, 295000)
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO public.role_policies (role_key, label, can_login, can_publish_listings, can_access_investment_desk, requires_kyc_approval, max_active_listings, verification_badge_required)
@@ -2472,7 +2851,7 @@ VALUES
   ('transport', 'Transport Fleet Operator', true, true, false, false, 60, true),
   ('wellness', 'Wellness Sanctuary Partner', true, true, false, false, 40, true),
   ('developer', 'Property Developer', true, true, true, true, 300, true),
-  ('agency', 'Estate Agency', true, true, true, true, 500, true)
+  ('agency', 'Brokerage Agency', true, true, false, true, 500, true)
 ON CONFLICT (role_key) DO NOTHING;
 
 INSERT INTO public.platform_governance (id, settings, role_controls, country_configs, commission_rates, feature_flags, moderation_settings)
@@ -2496,9 +2875,22 @@ VALUES (
     "transport": {"roleKey":"transport","label":"Transport Fleet Operator","canLogin":true,"canPublishListings":true,"canAccessInvestmentDesk":false,"requiresKycApproval":false,"maxActiveListings":60,"verificationBadgeRequired":true},
     "wellness": {"roleKey":"wellness","label":"Wellness Sanctuary Partner","canLogin":true,"canPublishListings":true,"canAccessInvestmentDesk":false,"requiresKycApproval":false,"maxActiveListings":40,"verificationBadgeRequired":true},
     "developer": {"roleKey":"developer","label":"Property Developer","canLogin":true,"canPublishListings":true,"canAccessInvestmentDesk":true,"requiresKycApproval":true,"maxActiveListings":300,"verificationBadgeRequired":true},
-    "agency": {"roleKey":"agency","label":"Estate Agency","canLogin":true,"canPublishListings":true,"canAccessInvestmentDesk":true,"requiresKycApproval":true,"maxActiveListings":500,"verificationBadgeRequired":true}
+    "agency": {"roleKey":"agency","label":"Brokerage Agency","canLogin":true,"canPublishListings":true,"canAccessInvestmentDesk":false,"requiresKycApproval":true,"maxActiveListings":500,"verificationBadgeRequired":true}
   }'::jsonb,
-  '[]'::jsonb,
+  '[
+    {"code":"ZA","name":"South Africa","region":"Southern Africa","currency":"ZAR","enabled":true,"featuredHub":true,"vatRatePct":15,"stampDutyPct":3.5,"targetRentalYieldPct":9.8,"monthlyRevenueTargetZar":1850000},
+    {"code":"NG","name":"Nigeria","region":"West Africa","currency":"NGN","enabled":true,"featuredHub":true,"vatRatePct":7.5,"stampDutyPct":2.0,"targetRentalYieldPct":14.2,"monthlyRevenueTargetZar":1420000},
+    {"code":"KE","name":"Kenya","region":"East Africa","currency":"KES","enabled":true,"featuredHub":true,"vatRatePct":16,"stampDutyPct":4.0,"targetRentalYieldPct":11.4,"monthlyRevenueTargetZar":980000},
+    {"code":"GH","name":"Ghana","region":"West Africa","currency":"GHS","enabled":true,"featuredHub":true,"vatRatePct":15,"stampDutyPct":1.0,"targetRentalYieldPct":12.1,"monthlyRevenueTargetZar":640000},
+    {"code":"RW","name":"Rwanda","region":"East Africa","currency":"RWF","enabled":true,"featuredHub":true,"vatRatePct":18,"stampDutyPct":1.5,"targetRentalYieldPct":10.6,"monthlyRevenueTargetZar":520000},
+    {"code":"EG","name":"Egypt","region":"North Africa","currency":"EGP","enabled":true,"featuredHub":false,"vatRatePct":14,"stampDutyPct":2.5,"targetRentalYieldPct":9.4,"monthlyRevenueTargetZar":790000},
+    {"code":"MA","name":"Morocco","region":"North Africa","currency":"MAD","enabled":true,"featuredHub":false,"vatRatePct":20,"stampDutyPct":4.0,"targetRentalYieldPct":8.7,"monthlyRevenueTargetZar":610000},
+    {"code":"TZ","name":"Tanzania","region":"East Africa","currency":"TZS","enabled":true,"featuredHub":false,"vatRatePct":18,"stampDutyPct":1.0,"targetRentalYieldPct":11.9,"monthlyRevenueTargetZar":440000},
+    {"code":"AO","name":"Angola","region":"Central Africa","currency":"AOA","enabled":true,"featuredHub":false,"vatRatePct":14,"stampDutyPct":2.0,"targetRentalYieldPct":12.8,"monthlyRevenueTargetZar":380000},
+    {"code":"BW","name":"Botswana","region":"Southern Africa","currency":"BWP","enabled":true,"featuredHub":false,"vatRatePct":14,"stampDutyPct":5.0,"targetRentalYieldPct":8.9,"monthlyRevenueTargetZar":310000},
+    {"code":"NA","name":"Namibia","region":"Southern Africa","currency":"NAD","enabled":true,"featuredHub":false,"vatRatePct":15,"stampDutyPct":3.0,"targetRentalYieldPct":8.5,"monthlyRevenueTargetZar":270000},
+    {"code":"SN","name":"Senegal","region":"West Africa","currency":"XOF","enabled":true,"featuredHub":false,"vatRatePct":18,"stampDutyPct":5.0,"targetRentalYieldPct":10.4,"monthlyRevenueTargetZar":295000}
+  ]'::jsonb,
   '{"shortStayPercent": 7, "longTermPlacementPercent": 2.5, "salesBoostZar": 299, "propertyManagerMonthlyZar": 199, "hotelCommissionPercent": 5}'::jsonb,
   '{"shortStays": true, "longTerm": true, "transport": true, "wellness": true, "flights": true, "neighborhoods": true, "professionals": true, "hotelRegistration": true, "aiConcierge": true, "aiValuation": true}'::jsonb,
   '{"requireKycToPublish": false, "autoModerateListings": true, "strictTitleDeedVerification": true, "sessionTimeoutMinutes": 15, "autoThrottleCooldownSeconds": 15, "aiModel": "gemini-4-hydrogen"}'::jsonb
@@ -2508,5 +2900,7 @@ ON CONFLICT (id) DO NOTHING;
 INSERT INTO public.user_governance_overrides (id, user_overrides)
 VALUES ('global', '{}'::jsonb)
 ON CONFLICT (id) DO NOTHING;
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 
 COMMIT;
